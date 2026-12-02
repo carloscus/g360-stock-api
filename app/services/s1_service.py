@@ -261,6 +261,11 @@ class ServicioStock:
         self._fecha_sucursales: Optional[datetime] = None
         # Fuente combinada
         self._enriched_todas: list[ItemStockEnriched] = []
+        # Refreshes en background en curso, por fuente (evita duplicados)
+        self._refresco_en_curso: dict[str, bool] = {
+            "general": False,
+            "sucursales": False,
+        }
         # Circuit breaker
         self._cb_fallos_general: int = 0
         self._cb_fallos_sucursales: int = 0
@@ -394,7 +399,7 @@ class ServicioStock:
         valido = bool(
             self._fecha_general
             and ahora - self._fecha_general
-            <= timedelta(seconds=settings.cache_ttl_segundos)
+            <= timedelta(seconds=self._ttl_de("general"))
         )
         return HealthResponse(
             status="ok",
@@ -506,6 +511,18 @@ class ServicioStock:
             self._enriched_general,
             self._enriched_sucursales,
         )
+
+    @staticmethod
+    def _ttl_de(fuente: str) -> int:
+        """TTL de cada fuente, en segundos.
+
+        La general manda: la consume /stock, que es el endpoint de trafico.
+        La de sucursales solo alimenta /almacenes y /resumen, de baja
+        frecuencia, asi que puede vivir mucho mas tiempo vigente.
+        """
+        if fuente == "sucursales":
+            return settings.cache_ttl_sucursales_segundos
+        return settings.cache_ttl_segundos
 
     @staticmethod
     def _es_momento_valido() -> bool:
@@ -816,10 +833,43 @@ class ServicioStock:
                 edad = ahora - fecha
 
             if (
-                edad > timedelta(seconds=settings.cache_ttl_segundos)
+                edad > timedelta(seconds=self._ttl_de(f))
                 and self._es_momento_valido()
             ):
-                self._actualizar_desde_origen(f)
+                self._refrescar_en_background(f)
+
+    def _refrescar_en_background(self, fuente: str) -> None:
+        """Dispara el refresh en un hilo aparte y devuelve de inmediato.
+
+        El cache vencido se sirve tal cual (con metadata.cache_expirado=true
+        para que el consumidor lo sepa) mientras se actualiza en background.
+
+        Motivo, medido en produccion: la descarga del ERP tarda ~8,3s desde
+        Render y el request que la disparaba pagaba esa espera entera
+        (10,2s y 11,7s observados). Con el refresh en background el request
+        responde en ~2ms con el dato del cache, y el ERP se actualiza igual.
+
+        Si no hay cache no hay nada que servir: en ese caso se descarga de
+        forma sincrona, porque responder vacio seria peor que esperar.
+        """
+        if self._refresco_en_curso.get(fuente):
+            # Ya hay un refresh de esta fuente en marcha: no duplicar.
+            return
+        self._refresco_en_curso[fuente] = True
+
+        def _worker() -> None:
+            try:
+                self._actualizar_desde_origen(fuente)
+            except Exception:
+                logger.exception("Refresh en background de %s fallo", fuente)
+            finally:
+                self._refresco_en_curso[fuente] = False
+
+        hilo = threading.Thread(
+            target=_worker, name=f"refresh-{fuente}", daemon=True
+        )
+        hilo.start()
+        logger.info("Refresh de %s enviado a background", fuente)
 
     def _actualizar_desde_origen(self, fuente: str) -> None:
         url = settings.source2_url if fuente == "sucursales" else settings.source1_url
@@ -835,7 +885,7 @@ class ServicioStock:
                 hay_items = bool(self._items_general)
             # Si otro hilo ya actualizo mientras esperamos el lock, salir
             if fecha and datetime.now(timezone.utc) - fecha < timedelta(
-                seconds=settings.cache_ttl_segundos
+                seconds=self._ttl_de(fuente)
             ):
                 return
             ruta_tmp = None
@@ -1136,9 +1186,12 @@ class ServicioStock:
             ref_fecha = self._fecha_general
             datos_ref = self._datos_general
 
+        # El TTL que se informa es el de la fuente consultada: con TTL
+        # distintos, informar el de general para todo seria mentiroso.
+        ttl_efectivo = self._ttl_de(fuente)
         cache_expirado = bool(
             ref_fecha
-            and ahora - ref_fecha > timedelta(seconds=settings.cache_ttl_segundos)
+            and ahora - ref_fecha > timedelta(seconds=ttl_efectivo)
         )
 
         return StockEnrichedResponse(
@@ -1148,7 +1201,7 @@ class ServicioStock:
                 total_skus=total,
                 total_almacenes=len(self._obtener_codigos_almacen(datos_ref)),
                 cache_expirado=cache_expirado,
-                cache_expiro_en=settings.cache_ttl_segundos,
+                cache_expiro_en=ttl_efectivo,
                 offset=offset,
                 limit=limit,
                 enriquecido=catalog_service.cargado,
@@ -1209,7 +1262,7 @@ class ServicioStock:
         ahora = datetime.now(timezone.utc)
         cache_expirado = bool(
             ref_fecha
-            and ahora - ref_fecha > timedelta(seconds=settings.cache_ttl_segundos)
+            and ahora - ref_fecha > timedelta(seconds=self._ttl_de(fuente))
         )
         fuente_label = {
             "general": "General (VES, 40, 118...)",

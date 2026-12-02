@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     request_timeout: int = 30
     # Maximo tamano de XLS descargado en bytes (5MB)
     xls_max_bytes: int = 5_242_880
+    # Nivel de log de la aplicacion. Sin configuracion de logging, el logger
+    # raiz queda en WARNING y todos los logger.info (latencia por request,
+    # refrescos de cache) se descartan silenciosamente.
+    log_nivel: str = 'INFO'
     # Circuit breaker: maximos fallos consecutivos antes de abrir circuito
     circuit_breaker_max_fallos: int = 3
     # Circuit breaker: segundos para intentar de nuevo despues de abrir

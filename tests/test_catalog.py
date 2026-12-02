@@ -5,19 +5,22 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.catalog_service import catalog_service
 
 client = TestClient(app)
-RUTA_CATALOGO = (
-    Path(__file__).parent.parent.parent
-    / "g360-master-data"
-    / "output"
-    / "catalogo_productos.json"
-)
+RUTA_CATALOGO = Path(__file__).parent / "fixtures" / "catalogo_productos.json"
+RUTA_SAMPLE_STOCK = Path(__file__).parent / "samples" / "REPT_STOCK_SAMPLE.xls"
+
+
+def _asegurar_stock_local() -> None:
+    """Pobla el cache de stock desde el reporte versionado (sin red)."""
+    from app.services.s1_service import servicio_stock
+
+    if not servicio_stock._items_general:
+        servicio_stock.procesar_archivo_local(str(RUTA_SAMPLE_STOCK))
 
 
 class TestCatalogHealth:
@@ -36,9 +39,6 @@ class TestCatalogHealth:
 
     def test_health_con_catalogo(self):
         """Health debe mostrar estado correcto cuando hay catalogo."""
-        if not RUTA_CATALOGO.exists():
-            pytest.skip("No hay archivo de catalogo para probar")
-
         with open(RUTA_CATALOGO, encoding="utf-8") as f:
             data = json.load(f)
 
@@ -68,7 +68,6 @@ class TestCatalogList:
         assert datos["metadata"]["total_skus"] == 0
         assert datos["items"] == []
 
-    @pytest.mark.skipif(not RUTA_CATALOGO.exists(), reason="No hay archivo de catalogo")
     def test_listar_catalogo(self):
         with open(RUTA_CATALOGO, encoding="utf-8") as f:
             data = json.load(f)
@@ -124,7 +123,6 @@ class TestCatalogUpload:
         assert respuesta.status_code == 400
         assert "Formato no soportado" in respuesta.json()["detail"]
 
-    @pytest.mark.skipif(not RUTA_CATALOGO.exists(), reason="No hay archivo de catalogo")
     def test_upload_catalogo_valido(self):
         with open(RUTA_CATALOGO, encoding="utf-8") as f:
             contenido = f.read()
@@ -148,7 +146,6 @@ class TestCatalogUpload:
         catalog_service._catalog = {}
         catalog_service._fecha_carga = None
 
-    @pytest.mark.skipif(not RUTA_CATALOGO.exists(), reason="No hay archivo de catalogo")
     def test_stock_con_enrich(self):
         """Verificar que /stock retorna campos del catalogo cuando esta cargado."""
         # Cargar catalogo
@@ -156,14 +153,10 @@ class TestCatalogUpload:
             data = json.load(f)
         catalog_service.cargar_desde_json(data)
 
-        # Usar datos en cache (general o sucursales)
         from app.services.s1_service import servicio_stock
 
-        if not servicio_stock._items_general:
-            servicio_stock._actualizar_desde_origen("general")
-
-        if not servicio_stock._items_general:
-            pytest.skip("No hay datos en cache para probar")
+        _asegurar_stock_local()
+        assert servicio_stock._items_general, "el fixture XLS no poblo el cache"
 
         respuesta = client.get("/api/v1/stock?limit=1")
         assert respuesta.status_code == 200
@@ -182,7 +175,6 @@ class TestCatalogUpload:
         catalog_service._catalog = {}
         catalog_service._fecha_carga = None
 
-    @pytest.mark.skipif(not RUTA_CATALOGO.exists(), reason="No hay archivo de catalogo")
     def test_sku_con_enrich(self):
         """Verificar que /stock/{sku} retorna campos del catalogo cuando esta cargado."""
         import json as _json
@@ -191,14 +183,10 @@ class TestCatalogUpload:
             data = _json.load(f)
         catalog_service.cargar_desde_json(data)
 
-        # Cargar stock de prueba
         from app.services.s1_service import servicio_stock
 
-        sample = Path(__file__).parent / "samples" / "REPT_STOCK_SAMPLE.xls"
-        if sample.exists():
-            servicio_stock.procesar_archivo_local(str(sample))
-        if not servicio_stock._items_general:
-            pytest.skip("No hay datos de stock cargados")
+        _asegurar_stock_local()
+        assert servicio_stock._items_general, "el fixture XLS no poblo el cache"
 
         respuesta = client.get("/api/v1/stock?limit=1")
         assert respuesta.status_code == 200

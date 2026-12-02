@@ -1,4 +1,43 @@
+# Artefactos de build / front
 .slides/node_modules/
+
+# Revisiones y estado de herramientas locales: nunca se versionan
 Manual_API_Equipo.review/
+.kilo/
+.vscode/
+.opencode/
+.antigravitycli/
+
+# Caches de Python, tests y lint
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Entornos virtuales
+.venv/
+venv/
+env/
+ENV/
+
+# Datos de runtime (caches y .bak que escribe la app)
 data/
+
+# Secretos: se versiona .env.example, nunca .env
+.env
+.env.*
+!.env.example
+
+# Worktrees: la regla del ecosistema los exige FUERA del checkout
+# (projects/.trees/<repo>/<rama>, en la raiz del workspace)
+projects/.trees/
+.trees/
+
+# Ruido de SO
+.DS_Store
+Thumbs.db
+*.log
+*.bak.json

@@ -392,6 +392,7 @@ Variables de entorno (prefix `S1_`):
 | `S1_CATALOGO_RUTA` | `data/catalog_cache.json` | Cache catálogo |
 | `S1_CATALOGO_TTL_SEGUNDOS` | `21600` | TTL del catálogo (6 horas) |
 | `S1_CATALOGO_RAW_URL` | URL GitHub | Fuente remota del catálogo |
+| `S1_CATALOGO_MAX_BYTES` | `33554432` | Tope del JSON de catálogo (32 MB), independiente del XLS |
 | `S1_PUERTO` | `8000` | Puerto del servidor |
 
 ### Seguridad y protecciones
@@ -407,22 +408,27 @@ Variables de entorno (prefix `S1_`):
 | `S1_REQUEST_TIMEOUT` | `30` | Timeout en segundos |
 | `S1_CORS_ORIGINS` | `*` | Orígenes CORS permitidos |
 
+### Límites y rendimiento
+
+| Variable | Default | Descripción |
+|----------|---------|-------------|
+| `S1_XLS_MAX_BYTES` | `5242880` | Máximo tamaño de XLS/JSON (5 MB) en descargas y uploads |
+| `S1_CIRCUIT_BREAKER_MAX_FALLOS` | `3` | Fallos antes de abrir circuito |
+| `S1_CIRCUIT_BREAKER_RESET_SEG` | `300` | Segundos para resetear circuito |
+
 ### Plan gratuito (Render Free)
 
 - El servicio corre en **plan Free** (512 MB RAM, 5 GB bandwidth/mes). Uso observado: ~20 MB RAM.
 - El disco es efimero: los caches (`data/*.json`) se regeneran al arrancar desde GitHub/S1.
 - El free tier duerme tras inactividad. `stock_cipsa.yaml` incluye un cron `stock-ping` cada 14 min que hace `GET /api/v1/health` para evitar cold starts.
 - `GET /api/v1/health` es publico (sin API key) para que Render healthcheck y el cron funcionen.
-| `S1_CIRCUIT_BREAKER_MAX_FALLOS` | `3` | Fallos antes de abrir circuito |
-| `S1_CIRCUIT_BREAKER_RESET_SEG` | `300` | Segundos para resetear circuito |
-| `S1_XLS_MAX_BYTES` | `5242880` | Máximo tamaño de XLS/JSON (5 MB) en descargas y uploads |
 
 ---
 
 ## Desarrollo
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.lock
 uvicorn app.main:app --reload --port 8000
 ```
 
@@ -433,6 +439,47 @@ Documentación interactiva en `http://localhost:8000/docs`.
 ```bash
 pytest tests/ -v
 ```
+
+#### Fixture de stock
+
+`tests/samples/REPT_STOCK_SAMPLE.xls` es el reporte **general** de S1
+(`parametroX2=0`) del 02/12/2026: 5.148 filas, 3.339 pares SKU/almacén,
+8 almacenes (106, 118, 121, 122, 129, 40, 92, VES) y taxonomía completa
+(LINEA/GRUPO/TIPO/FAMILIA). Lo consumen `tests/test_api.py` y
+`tests/test_parsers.py`.
+
+Para regenerarlo hay que bajar el reporte de la URL configurada en
+`S1_SOURCE1_URL` pero con `parametroX2=0` (ni `""` ni `"1"`: es un tercer
+valor, y con `""` el reporte viene sin taxonomía) y copiarlo a
+`tests/samples/REPT_STOCK_SAMPLE.xls` **sin re-guardarlo**: abrirlo con Excel
+rompe las celdas combinadas y el encabezado deja de estar en la fila 10. Debe
+cumplir: encabezado en la fila 10 (`ARTICULO`, `ALMACEN`, `UM`, `STOCK`,
+`PREDESPACHO`), almacenes `VES`/`40`/`118`, el SKU `011019`, alguna
+descripción con `FUTBOL` y una fila `TOTAL` al final.
+
+El ERP no garantiza el orden de las filas: dos descargas del mismo reporte
+pueden tener distinto SHA256 y el mismo contenido.
+
+> Contiene **datos reales de negocio** (SKUs, almacenes, cantidades). Está
+> commiteado por decisión explícita del equipo para que `git clone` + `pytest`
+> sea autosuficiente.
+
+#### Fixture de catálogo
+
+`tests/fixtures/catalogo_productos.json` es un recorte de 8 productos del
+catálogo maestro de `g360-master-data` (v3.8.0), con la metadata que la API
+lee de verdad (`categorias_por_linea`, `lineas_nombre_a_codigo`,
+`categorias_venta` y `almacenes.nombres` recortado a los 8 almacenes del
+reporte) y sin el lastre que nadie consume (`universo_skus`,
+`universo_stock`, `estadisticas`, `fuentes`, etc.).
+
+Los 8 SKUs (011019, 33301, 40883, 78340, 79025, 79103, 79104, 79109) están
+también en el fixture de stock, así que el enriquecimiento de `/stock` se
+verifica de punta a punta: `GET /api/v1/stock?search=011019` devuelve
+`un_bx=60` y `precio=9.16`.
+
+Se regenera recortando el `catalogo_productos.json` del maestro y ajustando
+`metadata.total_productos` al tamaño real del recorte.
 
 ---
 

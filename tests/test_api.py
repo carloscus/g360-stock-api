@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -13,11 +12,9 @@ client = TestClient(app)
 
 
 def setup_module():
-    if RUTA_SAMPLE.exists():
-        servicio_stock.procesar_archivo_local(str(RUTA_SAMPLE))
+    servicio_stock.procesar_archivo_local(str(RUTA_SAMPLE))
 
 
-@pytest.mark.skipif(not RUTA_SAMPLE.exists(), reason="No hay archivo sample")
 class TestConSample:
     def test_health(self):
         respuesta = client.get("/api/v1/health")

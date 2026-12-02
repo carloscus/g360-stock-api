@@ -1,0 +1,13 @@
+# El fixture de stock es un XLS OLE2 binario: Git no debe intentar
+# normalizarlo ni mostrarlo como texto en los diffs.
+*.xls binary
+*.xlsx binary
+
+# Los lockfiles y el JSON de fixtures van con LF en el repositorio para que
+# el hash no dependa de core.autocrlf de cada maquina.
+*.json text eol=lf
+package-lock.json text eol=lf
+
+# Scripts de shell y configs de Python.
+*.sh text eol=lf
+*.py text eol=lf

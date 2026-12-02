@@ -840,10 +840,18 @@ class ServicioStock:
                 return
             ruta_tmp = None
             try:
+                # Se mide cada fase por separado: cuando el refresh bloquea
+                # un request, hay que saber cuanto se va en la descarga al ERP
+                # (la red) y cuanto en el parseo (la CPU). Son costos de
+                # naturaleza distinta y se corrigen distinto.
+                t_descarga = time.perf_counter()
                 ruta_tmp = self._descargar_xls(url)
+                t_parseo = time.perf_counter()
                 datos = parsear_stock_desde_xls(ruta_tmp)
+                t_transform = time.perf_counter()
                 items = self._transformar_items(datos)
                 enriched = self._enriquecer_items(items)
+                t_fin = time.perf_counter()
                 ahora = datetime.now(timezone.utc)
                 if fuente == "sucursales":
                     self._datos_sucursales = datos
@@ -862,6 +870,14 @@ class ServicioStock:
                 self._rebuild_todas()
                 self._guardar_cache(cache_ruta, fuente)
                 logger.info("Cache %s actualizado: %d SKUs", fuente, len(items))
+                logger.info(
+                    "Refresh %s: descarga=%.2fs parseo=%.2fs transformacion=%.2fs total=%.2fs",
+                    fuente,
+                    t_parseo - t_descarga,
+                    t_transform - t_parseo,
+                    t_fin - t_transform,
+                    t_fin - t_descarga,
+                )
             except Exception:
                 # Actualizar circuit breaker
                 if fuente == "sucursales":

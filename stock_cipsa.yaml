@@ -25,6 +25,10 @@ services:
         value: "data/catalog_cache.json"
       - key: S1_CATALOGO_TTL_SEGUNDOS
         value: "21600"
+      # Nivel de log: INFO incluye la latencia por request y la duracion de
+      # cada refresco de cache. Sin esto se opera a ciegas.
+      - key: S1_LOG_NIVEL
+        value: "INFO"
     healthCheckPath: /api/v1/health
 
 # Cron para mantener el dyno activo y evitar el cold start por sleep.

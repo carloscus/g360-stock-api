@@ -393,6 +393,7 @@ Variables de entorno (prefix `S1_`):
 | `S1_CATALOGO_TTL_SEGUNDOS` | `21600` | TTL del catálogo (6 horas) |
 | `S1_CATALOGO_RAW_URL` | URL GitHub | Fuente remota del catálogo |
 | `S1_CATALOGO_MAX_BYTES` | `33554432` | Tope del JSON de catálogo (32 MB), independiente del XLS |
+| `S1_LOG_NIVEL` | `INFO` | Nivel de log de la app. `INFO` incluye la latencia por request y la duración de cada refresco de cache |
 | `S1_PUERTO` | `8000` | Puerto del servidor |
 
 ### Seguridad y protecciones

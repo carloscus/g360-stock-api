@@ -20,6 +20,18 @@ from app.config import settings
 from app.routers import catalog, health, resumen, stock, upload
 from app.services.catalog_service import catalog_service
 
+# Sin esto, el logger raiz queda en WARNING y los logger.info de la app
+# (latencia por request, refrescos de cache) nunca llegan al log del
+# servicio: la instrumentacion existe pero no se ve.
+logging.basicConfig(
+    level=getattr(logging, settings.log_nivel.upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    # force=True: uvicorn ya instala sus handlers en el root, y
+    # basicConfig() sin force es no-op si ya hay handlers: el nivel
+    # INFO no se aplicaria y los logs de la app seguirian descartandose.
+    force=True,
+)
+
 logger = logging.getLogger("g360")
 
 # Rutas exentas del rate limit (health checks de Render y docs publicos)

@@ -47,3 +47,34 @@ pip install -r requirements.lock
 - **Sin paths de tu máquina**: nada de rutas absolutas locales ni secretos en el código.
 - **Evidencia**: al entregar, reportá el comando que corriste y su salida. Si no pudiste verificar, decilo.
 <!-- g360:agents:end -->
+
+## Notas operativas (fuera del bloque generado)
+
+Esto no lo regenera `g360 agents`. Son reglas del repo que no son obvias
+y que evitan romper el comportamiento de cache.
+
+- **El refresco respeta horario laboral** (`app/services/s1_service.py`):
+  solo descarga del ERP de lunes a sabado de 7:00 a 22:59 hora de Lima
+  (`America/Lima`). Fuera de ese horario -y los domingos- se sirve el
+  cache vencido con `metadata.cache_expirado=true`, sin tocar la red. Los
+  tests corren en horario laboral, asi que un test que dispare un refresh
+  real tarda ~7,5 s.
+- **El lock con doble verificacion** (`_actualizar_desde_origen`) garantiza
+  que solo un request dispare la descarga cuando el TTL expiro. Si lo
+  tocas, mantene ese doble check: sin el, N requests concurrentes bajan
+  el mismo XLS.
+- **Los fixtures de tests son datos reales del cliente** y estan versionados a
+  proposito (decision explicita del equipo) para que `git clone` + `pytest`
+  sea autosuficiente. Hay **dos** reportes: el general (`parametroX2=0`) y
+  el de sucursales (`parametroX2=1`). Si falta el de sucursales, `/almacenes`,
+  `/resumen` y `/stock/{sku}` intentan descargar del ERP y la suite necesita
+  red.
+- **Los fixtures nunca se re-guardan** (abrir el XLS con Excel rompe las
+  celdas combinadas y el encabezado deja de estar en la fila 10).
+- **Dependencias**: `requirements.txt` declara rangos, `requirements.lock` fija
+  las versiones. La verificacion usa el lock.
+- **Presupuesto de Render Free**: ~127 MB de RAM de 512 MB, y 5 GB/mes de
+  bandwidth. `/api/v1/catalog` pesa 2,5 MB por request y `/api/v1/stock` sin
+  `limit` devuelve ~2 MB: son las dos vias de agotar el quota. Detalle en el
+  README.
+

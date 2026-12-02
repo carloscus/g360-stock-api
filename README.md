@@ -418,10 +418,56 @@ Variables de entorno (prefix `S1_`):
 
 ### Plan gratuito (Render Free)
 
-- El servicio corre en **plan Free** (512 MB RAM, 5 GB bandwidth/mes). Uso observado: ~20 MB RAM.
+- El servicio corre en **plan Free** (512 MB RAM, 5 GB bandwidth/mes).
+- **RAM medido: ~127 MB** con los dos reportes de S1 parseados y el catálogo
+  maestro completo (3.622 SKUs) en memoria: 25% del límite. El desglose
+  aproximado es 92 MB de intérprete + dependencias, 20 MB por los reportes de
+  stock y 10 MB por el catálogo.
 - El disco es efimero: los caches (`data/*.json`) se regeneran al arrancar desde GitHub/S1.
 - El free tier duerme tras inactividad. `stock_cipsa.yaml` incluye un cron `stock-ping` cada 14 min que hace `GET /api/v1/health` para evitar cold starts.
 - `GET /api/v1/health` es publico (sin API key) para que Render healthcheck y el cron funcionen.
+
+#### Presupuesto de bandwidth
+
+El quota mensual de 5 GB se consume con el **trafico de la API**, no con las
+descargas al ERP (esas salen de Render hacia `appweb.cipsa.com.pe`).
+
+| Consulta | Peso por request | Polling | GB/mes |
+|---|---|---|---|
+| `/api/v1/stock?limit=50` | 44 KB | cada 60 s | 1,8 GB |
+| `/api/v1/stock?limit=50` | 44 KB | cada 30 s | 3,6 GB |
+| `/api/v1/stock?limit=50` | 44 KB | cada 10 s | **10,8 GB (excede)** |
+| `/api/v1/catalog` | 2,5 MB | por render | 0,4 GB con 1 carga/dia |
+
+Reglas practicas para no agotar el quota:
+
+- Un front que polea `/stock` no deberia bajar de **30 s** entre llamadas.
+- `/api/v1/catalog` pesa 2,5 MB: pedirlo en cada render de pagina es la via
+  mas rapida de agotar el quota. Conviene cachearlo en el cliente.
+- `GET /api/v1/stock` **sin `limit`** devuelve ~2 MB; usar `limit` siempre.
+
+#### Versionado de dependencias en el deploy
+
+`requirements.txt` declara rangos y `requirements.lock` fija las 36 versiones
+exactas que se testean (fastapi 0.162.0, pydantic 2.14.1, starlette 1.9.0,
+httpx 0.28.1...). El comando de verificacion usa el lock, pero el blueprint
+de RenderTodavia instala desde el `.txt`: el deploy puede quedar con versiones
+distintas a las que corrieron los tests. Migrar el `buildCommand` a
+`pip install -r requirements.lock` es un cambio de una linea, con el lock ya
+versionado en el repo.
+
+#### Latencia
+
+| Camino | Latencia |
+|---|---|
+| Cache vigente | 16-42 ms |
+| Cache vencido, dentro de horario laboral (L-S 7:00-22:59 Lima) | el request que dispara el refresh **espera** la descarga al ERP: ~7,5 s |
+| Cache vencido, fuera de horario | ~20 ms (se sirve el cache vencido) |
+| Cold start (el dyno dormio) | ~10-15 s (lifespan + catalogo) |
+
+El refresh es bloqueante y sincronico, pero el lock con doble verificacion
+garantiza que **solo un request** dispare la descarga: el resto espera el lock
+y sale rapido con el cache ya fresco.
 
 ---
 

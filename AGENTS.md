@@ -59,6 +59,12 @@ y que evitan romper el comportamiento de cache.
   cache vencido con `metadata.cache_expirado=true`, sin tocar la red. Los
   tests corren en horario laboral, asi que un test que dispare un refresh
   real tarda ~7,5 s.
+- **El ERP no tolera dos descargas simultaneas**: con dos requests en
+  paralelo responde HTTP 500 con una pagina HTML de 2.835 bytes (no es el
+  XLS). Medido: 47% de las rondas en paralelo fallaron, contra 0 de 20
+  secuencial. Falla incluso con el mismo reporte dos veces: el problema es
+  la sesion de ASP.NET, no la URL. Un desfasaje de 0,2 s entre las dos
+  descargas lo evita. Por eso las fuentes se descargan secuencialmente.
 - **El lock con doble verificacion** (`_actualizar_desde_origen`) garantiza
   que solo un request dispare la descarga cuando el TTL expiro. Si lo
   tocas, mantene ese doble check: sin el, N requests concurrentes bajan

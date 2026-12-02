@@ -374,6 +374,46 @@ Backup rotativo (`.bak`) si el principal se corrompe. Los items se enriquecen **
 5. **Descarga falla + hay cache** → sirve cache vencido, reintenta en ~10 min
 6. **Descarga con errores transitorios** → red/timeout/5xx se reintentan con backoff (2–8s) antes de dar el fallo por definitivo
 
+#### Restricciones del ERP (medidas, no supuestas)
+
+El ERP es una app ASP.NET/IIS 7.5 con estado de sesion. Dos consecuencias
+verificadas contra produccion:
+
+- **No tolera dos descargas simultaneas.** Con dos requests en paralelo, una
+  responde **HTTP 500** con una pagina HTML de 2.835 bytes (no es el XLS).
+  Medido: **7 de 15 rondas (47%)** fallaron en paralelo, contra **0 de 20**
+  secuencial. No depende de la URL: falla tambien con el mismo reporte dos
+  veces, porque el problema es la sesion del servidor.
+- **Un desfasaje de 0,2 s entre las dos descargas lo evita**: 0 fallos de 10.
+  Con 0,3 s el tiempo total baja de 9,90 s (secuencial) a 5,94 s, con 0
+  fallos.
+
+Por eso las dos fuentes se descargan **secuencialmente**. No es una decision
+estetica: hacerlo en paralelo sin desfasaje rompe la mitad de las veces.
+
+#### Que se midio y que se descarto
+
+Medido contra el ERP real:
+
+| Escenario | Resultado |
+|---|---|
+| Descarga `general` | 5,73 s (897 KB) |
+| Descarga `sucursales` | 4,17 s (1,1 MB) |
+| Ambas secuenciales | 9,90 s |
+| Ambas en paralelo (sin desfasaje) | 5,92 s, **47% de HTTP 500** |
+| Ambas en paralelo (desfasaje 0,3 s) | 5,94 s, 0 fallos |
+| Parseo del XLS | 0,25-1,13 s |
+| Transformacion + enriquecimiento | 0,14-0,26 s |
+
+El **84% del refresh es la descarga**, no el CPU. Por eso el arreglo de raiz,
+si toca al refresh, apunta a reducir la dependencia del ERP y no a hacer el
+proceso asincrono.
+
+Se evaluo y **se descarto** precargar el stock en background al arrancar: con
+el disco efimero de Render el primer request pagaba 7,79 s, y la precarga
+lo dejo en 6,84 s (2,7%, dentro del ruido). La razon es que el lock con doble
+verificacion ya serializaba las descargas y evitaba duplicados: la precarga
+solo cambia *quien* inicia la descarga, no cuanto espera el usuario.
 ---
 
 ## Configuración

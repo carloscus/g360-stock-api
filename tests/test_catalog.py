@@ -13,14 +13,26 @@ from app.services.catalog_service import catalog_service
 client = TestClient(app)
 RUTA_CATALOGO = Path(__file__).parent / "fixtures" / "catalogo_productos.json"
 RUTA_SAMPLE_STOCK = Path(__file__).parent / "samples" / "REPT_STOCK_SAMPLE.xls"
+RUTA_SAMPLE_SUCURSALES = (
+    Path(__file__).parent / "samples" / "REPT_STOCK_SUCURSALES.xls"
+)
 
 
 def _asegurar_stock_local() -> None:
-    """Pobla el cache de stock desde el reporte versionado (sin red)."""
+    """Pobla el cache de stock desde los reportes versionados (sin red).
+
+    Carga el reporte general y el de sucursales: este ultimo es el que
+    consultan /almacenes, /resumen y /stock/{sku}. Si faltara, esos endpoints
+    lo descargarian del ERP y la suite dependeria de la red.
+    """
     from app.services.s1_service import servicio_stock
 
     if not servicio_stock._items_general:
         servicio_stock.procesar_archivo_local(str(RUTA_SAMPLE_STOCK))
+    if not servicio_stock._items_sucursales:
+        servicio_stock.procesar_archivo_local(
+            str(RUTA_SAMPLE_SUCURSALES), fuente="sucursales"
+        )
 
 
 class TestCatalogHealth:

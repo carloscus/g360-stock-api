@@ -8,11 +8,18 @@ from app.main import app
 from app.services.s1_service import servicio_stock
 
 RUTA_SAMPLE = Path(__file__).parent / "samples" / "REPT_STOCK_SAMPLE.xls"
+RUTA_SUCURSALES = (
+    Path(__file__).parent / "samples" / "REPT_STOCK_SUCURSALES.xls"
+)
 client = TestClient(app)
 
 
 def setup_module():
+    # Ambos reportes del S1: general y sucursales. Sin el de sucursales, los
+    # endpoints que lo consultan intentan descargarlo del ERP y la suite
+    # dependeria de la red.
     servicio_stock.procesar_archivo_local(str(RUTA_SAMPLE))
+    servicio_stock.procesar_archivo_local(str(RUTA_SUCURSALES), fuente="sucursales")
 
 
 class TestConSample:

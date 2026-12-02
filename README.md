@@ -406,7 +406,7 @@ Variables de entorno (prefix `S1_`):
 | `S1_CATALOGO_REFRESH_MAX_FALLOS` | `2` | Fallos consecutivos de auto-refresh del catálogo antes de abrir cooldown |
 | `S1_CATALOGO_REFRESH_COOLDOWN_SEG` | `300` | Segundos sin reintentar refresh del catálogo tras fallos (anti-storm) |
 | `S1_REQUEST_TIMEOUT` | `30` | Timeout en segundos |
-| `S1_CORS_ORIGINS` | `*` | Orígenes CORS permitidos |
+| `S1_CORS_ORIGINS` | `https://carloscus.github.io,http://localhost:3000,http://localhost:5173` | Orígenes CORS permitidos |
 
 ### Límites y rendimiento
 
@@ -455,14 +455,23 @@ falla en rojo.
 (LINEA/GRUPO/TIPO/FAMILIA). Lo consumen `tests/test_api.py` y
 `tests/test_parsers.py`.
 
-Para regenerarlo hay que bajar el reporte de la URL configurada en
-`S1_SOURCE1_URL` pero con `parametroX2=0` (ni `""` ni `"1"`: es un tercer
-valor, y con `""` el reporte viene sin taxonomía) y copiarlo a
-`tests/samples/REPT_STOCK_SAMPLE.xls` **sin re-guardarlo**: abrirlo con Excel
-rompe las celdas combinadas y el encabezado deja de estar en la fila 10. Debe
-cumplir: encabezado en la fila 10 (`ARTICULO`, `ALMACEN`, `UM`, `STOCK`,
-`PREDESPACHO`), almacenes `VES`/`40`/`118`, el SKU `011019`, alguna
-descripción con `FUTBOL` y una fila `TOTAL` al final.
+`tests/samples/REPT_STOCK_SUCURSALES.xls` es el reporte de **sucursales**
+(`parametroX2=1`) del mismo día: 5.863 filas, 4.900 pares SKU/almacén y
+12 sucursales (S1, S2, S3, S5, S6, S9, S11, S13, S14, S15, S16, S17).
+
+Los dos hacen falta: `/api/v1/almacenes`, `/api/v1/resumen` y
+`/api/v1/stock/{sku}` consultan el reporte de sucursales, y si el cache está
+vacío la app intenta descargarlo del ERP. Con un solo fixture, la suite
+dependería de la red.
+
+Para regenerarlos hay que bajar los reportes de la URL configurada en
+`S1_SOURCE1_URL` con `parametroX2=0` (general) y `parametroX2=1`
+(sucursales) — `""` es un tercer valor que devuelve el reporte sin
+taxonomía — y copiarlos a `tests/samples/` **sin re-guardarlos**: abrirlo
+con Excel rompe las celdas combinadas y el encabezado deja de estar en la
+fila 10. Deben cumplir: encabezado en la fila 10 (`ARTICULO`, `ALMACEN`,
+`UM`, `STOCK`, `PREDESPACHO`), el SKU `011019`, alguna descripción con
+`FUTBOL` y una fila `TOTAL` al final.
 
 El ERP no garantiza el orden de las filas: dos descargas del mismo reporte
 pueden tener distinto SHA256 y el mismo contenido.

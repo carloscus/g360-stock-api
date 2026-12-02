@@ -27,6 +27,9 @@ class TestXlsFallback:
         filas = leer_xls(str(RUTA_SAMPLE))
         encabezado = filas[9]
         # xlrd decodifica la cabecera como UTF-8 correcto ("ARTÃCULO").
+        # Comparar sin acentos evita depender del encoding con el que el ERP
+        # escribio la cabecera.
+        assert _sin_acentos(encabezado[2]) == "ARTICULO"
         assert "ALMACEN" in encabezado[9]
         assert "STOCK" in encabezado[13]
 

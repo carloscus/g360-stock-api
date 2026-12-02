@@ -443,9 +443,13 @@ El comando de verificacion del repo es `pytest` (instalacion previa con
 pytest
 ```
 
-Corre **sin red**: los tests no salen a S1 ni al catalogo remoto; usan los
-fixtures versionados. Ningun test se saltea: si un fixture falta, la suite
-falla en rojo.
+Corre **sin red**: los tests no salen a S1 ni al catalogo remoto, usan los
+fixtures versionados. Verificado bloqueando toda conexion que no sea
+loopback y con `data/` vacio: la suite completa pasa en verde. Ningun test se
+saltea: si un fixture falta, la suite falla en rojo.
+
+> La app **si** accede a la red en produccion (auto-carga el catalogo desde
+> GitHub porque el disco de Render es efimero). Lo que es offline es la suite.
 
 #### Fixture de stock
 

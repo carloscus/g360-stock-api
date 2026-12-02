@@ -436,9 +436,16 @@ Documentación interactiva en `http://localhost:8000/docs`.
 
 ### Tests
 
+El comando de verificacion del repo es `pytest` (instalacion previa con
+`pip install -r requirements.lock`):
+
 ```bash
-pytest tests/ -v
+pytest
 ```
+
+Corre **sin red**: los tests no salen a S1 ni al catalogo remoto; usan los
+fixtures versionados. Ningun test se saltea: si un fixture falta, la suite
+falla en rojo.
 
 #### Fixture de stock
 

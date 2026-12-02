@@ -450,11 +450,15 @@ Reglas practicas para no agotar el quota:
 
 `requirements.txt` declara rangos y `requirements.lock` fija las 36 versiones
 exactas que se testean (fastapi 0.162.0, pydantic 2.14.1, starlette 1.9.0,
-httpx 0.28.1...). El comando de verificacion usa el lock, pero el blueprint
-de RenderTodavia instala desde el `.txt`: el deploy puede quedar con versiones
-distintas a las que corrieron los tests. Migrar el `buildCommand` a
-`pip install -r requirements.lock` es un cambio de una linea, con el lock ya
-versionado en el repo.
+httpx 0.28.1...). El comando de verificacion **y** el `buildCommand` del
+blueprint de Render instalan desde el lock, asi que el deploy corre las mismas
+versiones que los tests. El blueprint tambien fija `pythonVersion: 3.13`, la
+version con la que se genero el lock: sin ella, un build futuro podria usar
+un interpreter incompatible con los wheels compilados (`pydantic-core`,
+`httptools`).
+
+Al cambiar dependencias: actualizar `requirements.txt` **y** regenerar el lock,
+para que ambas vias instalen lo mismo.
 
 #### Latencia
 

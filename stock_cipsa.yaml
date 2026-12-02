@@ -2,7 +2,11 @@ services:
   - type: web
     name: g360-stock-api
     env: python
-    buildCommand: pip install -r requirements.txt
+    # El lock se genero con Python 3.13: fijar la version evita que un
+    # build future use un interpreter incompatible con los wheels compilados
+    # (pydantic-core, httptools).
+    pythonVersion: 3.13
+    buildCommand: pip install -r requirements.lock
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     envVars:
       # Las URLs de la fuente de datos deben configurarse en el Dashboard de Render

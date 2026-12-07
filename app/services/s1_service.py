@@ -838,6 +838,31 @@ class ServicioStock:
             ):
                 self._refrescar_en_background(f)
 
+    def precargar_fuentes(self) -> None:
+        """Repone el cache de ambas fuentes al arrancar el servicio.
+
+        Motivo, medido en produccion: el disco de Render es efimero, asi que
+        cada reinicio del dyno (deploy, spindown) pierde el cache. El primer
+        request tras el reinicio encuentra el cache vacio y por eso tiene que
+        descargar del ERP de forma sincrona: se observaron 504 Gateway Timeout
+        cuando la descarga tardaba 38s (el timeout del middleware es 60s, pero
+        el pico seaproxima).
+
+        Con esta precarga el cache se repone solo en cuanto arranca el
+        servicio, sin que ningun request la espere. El arranque NO se bloquea:
+        la descarga corre en un hilo aparte.
+
+        Se apoya en el refresh en background, asi que es idempotente y no
+        duplica descargas.
+        """
+        for fuente in ("general", "sucursales"):
+            try:
+                self._refrescar_si_es_necesario(fuente)
+            except Exception:
+                # Una fuente fallida no debe impedir la otra: el servicio
+                # arranca igual y el circuit breaker se encarga de reintentar.
+                logger.exception("Precarga de %s fallo", fuente)
+
     def _refrescar_en_background(self, fuente: str) -> None:
         """Dispara el refresh en un hilo aparte y devuelve de inmediato.
 

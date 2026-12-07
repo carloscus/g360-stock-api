@@ -154,6 +154,8 @@ def verificar_read_api_key(api_key: str = Depends(api_key_header)) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Iniciando G360 Stock API...")
+    from app.services.s1_service import servicio_stock
+
     # Si el disco es efimero (Render free), el catalogo se pierde en cada
     # reinicio. Auto-cargarlo desde la fuente remota para nunca quedar vacio.
     if not catalog_service.cargado:
@@ -165,15 +167,29 @@ async def lifespan(app: FastAPI):
                 logger.info(
                     "Catalogo auto-cargado: %s SKUs", resultado.get("total_skus")
                 )
-                from app.services.s1_service import servicio_stock
-
                 servicio_stock.re_enriquecer()
             else:
                 logger.warning("Auto-carga fallo: %s", resultado.get("error"))
         except (OSError, RuntimeError) as e:
             logger.exception("Auto-carga fallo inesperado: %s", e)
-    yield
-    logger.info("G360 Stock API detenida.")
+    # Precarga del stock en background. El disco de Render es efimero: cada
+    # reinicio del dyno pierde el cache, y sin esto el primer request
+    # descarga del ERP de forma sincrona (se observaron 504 Gateway Timeout
+    # con descargas de 38s).
+    #
+    # Va en background y no bloquea el arranque: el healthcheck de Render
+    # tiene que responder rapido. El request que llegue mientras la precarga
+    # corre espera el lock (no dispara una descarga duplicada: el double
+    # check de _actualizar_desde_origen lo evita) y sale con los datos ya
+    # listos en cuanto la precarga termina.
+    tarea_preload = asyncio.create_task(
+        asyncio.to_thread(servicio_stock.precargar_fuentes)
+    )
+    try:
+        yield
+    finally:
+        tarea_preload.cancel()
+        logger.info("G360 Stock API detenida.")
 
 
 # ── App ─────────────────────────────────────────────────────────────

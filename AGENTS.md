@@ -65,6 +65,13 @@ y que evitan romper el comportamiento de cache.
   secuencial. Falla incluso con el mismo reporte dos veces: el problema es
   la sesion de ASP.NET, no la URL. Un desfasaje de 0,2 s entre las dos
   descargas lo evita. Por eso las fuentes se descargan secuencialmente.
+- **El disco de Render es efimero**: cada reinicio del dyno (deploy o spindown)
+  pierde el cache, y el primer request tendria que descargar del ERP de forma
+  sincrona (se observaron 504 Gateway Timeout con descargas de 38s). Por eso el
+  lifespan **precarga el stock en background** al arrancar (`precargar_fuentes`):
+  la descarga se adelanta y ningun request la espera. Si tocas el lifespan,
+  mantenela en `asyncio.create_task`: un await bloquearia el arranque y el
+  healthcheck de Render.
 - **El lock con doble verificacion** (`_actualizar_desde_origen`) garantiza
   que solo un request dispare la descarga cuando el TTL expiro. Si lo
   tocas, mantene ese doble check: sin el, N requests concurrentes bajan

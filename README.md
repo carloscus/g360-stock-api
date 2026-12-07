@@ -473,6 +473,22 @@ Variables de entorno (prefix `S1_`):
 | `S1_CIRCUIT_BREAKER_MAX_FALLOS` | `3` | Fallos antes de abrir circuito |
 | `S1_CIRCUIT_BREAKER_RESET_SEG` | `300` | Segundos para resetear circuito |
 
+### Arranque en frio
+
+El disco de Render es efimero: cada reinicio del dyno (deploy o spindown)
+pierde el cache. Sin mas, el primer request tras el reinicio descarga del
+ERP de forma sincrona y se observaron **504 Gateway Timeout** cuando la
+descarga tardaba 38s (el timeout del middleware es 60s).
+
+Por eso el servicio **precarga el stock en background al arrancar**: la
+descarga se adelanta al arranque y ningun request la espera. El arranque no
+se bloquea (el healthcheck de Render tiene que responder rapido) y el request
+que llegue durante la precarga espera el lock, no dispara una descarga
+duplicada.
+
+Medido: con la precarga lista, el primer request responde en **0,010 s**;
+sin ella, en **8,94 s**.
+
 ### Plan gratuito (Render Free)
 
 - El servicio corre en **plan Free** (512 MB RAM, 5 GB bandwidth/mes).

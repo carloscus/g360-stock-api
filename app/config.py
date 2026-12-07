@@ -17,8 +17,13 @@ class Settings(BaseSettings):
     # debe reutilizar la clave administrativa de upload/catalogo.
     read_api_key: str = ""
     cache_ttl_segundos: int = (
-        600  # 10 minutos: fuente online + mucha variacion en temporada
+        14400  # 4 horas: fuente online + mucha variacion en temporada
     )
+    # La fuente de sucursales solo la consulta /almacenes y /resumen, que se
+    # piden muy pocas veces. Con el mismo TTL que la general golpeaba al ERP
+    # 96 veces al dia sin aportar nada: 96 descargas (8s cada una desde
+    # Render) para un endpoint de baja frecuencia.
+    cache_ttl_sucursales_segundos: int = 86400  # 24 horas
     cache_ruta: str = "data/stock_cache.json"
     cache_ruta2: str = "data/stock_cache_sucursales.json"
     puerto: int = 8000

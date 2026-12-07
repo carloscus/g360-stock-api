@@ -369,10 +369,25 @@ Backup rotativo (`.bak`) si el principal se corrompe. Los items se enriquecen **
 
 1. **Sin cache** → descarga forzada (sin importar día/hora)
 2. **Cache vigente** (< TTL) → sirve directo
-3. **Cache vencido + horario válido** (L-S 7:00–22:59 Lima) → descarga fresh
+3. **Cache vencido + horario válido** (L-S 7:00–22:59 Lima) → **se sirve el
+   cache vencido** (`cache_expirado=true`) y la descarga corre **en background**
 4. **Cache vencido + fuera de horario** → sirve cache vencido (`cache_expirado=true`)
 5. **Descarga falla + hay cache** → sirve cache vencido, reintenta en ~10 min
 6. **Descarga con errores transitorios** → red/timeout/5xx se reintentan con backoff (2–8s) antes de dar el fallo por definitivo
+
+El TTL es **por fuente**: `S1_CACHE_TTL_SEGUNDOS` (4 h) para la general, que
+consume `/stock`, y `S1_CACHE_TTL_SUCURSALES_SEGUNDOS` (24 h) para la de
+sucursales, que solo alimenta `/almacenes` y `/resumen`.
+
+El refresh en background existe porque la descarga del ERP tarda ~8,3 s desde
+Render: medido en producción, el request que la disparaba pagaba esa espera
+entera (10,2 s y 11,7 s observados). Con el refresh en background el request
+responde en ~2 ms con el cache vencido y el ERP se actualiza igual. Si **no**
+hay cache, la descarga sigue siendo síncrona: no hay nada que servir y
+responder vacío sería peor que esperar.
+
+Con un TTL de 4 h/24 h, las descargas al ERP bajan de **192 a 4 por día**
+(contando 16 h de horario laboral).
 
 #### Restricciones del ERP (medidas, no supuestas)
 
@@ -426,7 +441,8 @@ Variables de entorno (prefix `S1_`):
 |----------|---------|-------------|
 | `S1_SOURCE1_URL` | URL appweb | Fuente general |
 | `S1_SOURCE2_URL` | URL appweb | Fuente sucursales |
-| `S1_CACHE_TTL_SEGUNDOS` | `600` | TTL del cache de stock (10 min) |
+| `S1_CACHE_TTL_SEGUNDOS` | `14400` | TTL del cache general (4 h): lo consume `/stock` |
+| `S1_CACHE_TTL_SUCURSALES_SEGUNDOS` | `86400` | TTL del cache de sucursales (24 h): solo lo usan `/almacenes` y `/resumen` |
 | `S1_CACHE_RUTA` | `data/stock_cache.json` | Cache general |
 | `S1_CACHE_RUTA2` | `data/stock_cache_sucursales.json` | Cache sucursales |
 | `S1_CATALOGO_RUTA` | `data/catalog_cache.json` | Cache catálogo |

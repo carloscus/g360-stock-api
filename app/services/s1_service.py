@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -12,8 +14,12 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 
 from app.config import settings
+from app.core.estado import cuerpo_error_503
+from app.core.excepciones import DatosNoDisponiblesError
 from app.core.constants import (
     ENCABEZADOS_HTTP,
     ALMACEN_PRINCIPAL,
@@ -24,6 +30,7 @@ from app.core.constants import (
     categoria_venta,
 )
 from app.core.parsers import parsear_stock_desde_xls
+from app.core.tokens import TokensFuente
 from app.models.schemas import (
     AlmacenStock,
     ItemStock,
@@ -43,6 +50,11 @@ logger = logging.getLogger(__name__)
 LIMA_TZ = timezone(timedelta(hours=-5))
 
 _PLACEHOLDERS = frozenset({"", "TODOS"})
+
+# Desfasaje entre descargas al ERP para evitar que el ERP rechace
+# descargas simultaneas (sesion ASP.NET). Medido: 0,2 s entre descargas
+# evita el HTTP 500 del ERP.
+DESFASE_ERP_SEG = 0.2
 
 # Regex consolidados para linea
 _RE_2CHAR = re.compile(r"^([0-9A-Z]{2})$")
@@ -247,6 +259,12 @@ def _revision_de_item(
 
 
 class ServicioStock:
+    # ContextVar para saber si estamos dentro de un request async (para no
+    # descargar sincronico en el camino del request).
+    _EN_REQUEST_ASYNC: contextvars.ContextVar[bool] = contextvars.ContextVar(
+        "en_request_async", default=False
+    )
+
     def __init__(self):
         self._lock = threading.Lock()
         # Fuente general
@@ -261,16 +279,19 @@ class ServicioStock:
         self._fecha_sucursales: Optional[datetime] = None
         # Fuente combinada
         self._enriched_todas: list[ItemStockEnriched] = []
-        # Refreshes en background en curso, por fuente (evita duplicados)
-        self._refresco_en_curso: dict[str, bool] = {
-            "general": False,
-            "sucursales": False,
-        }
         # Circuit breaker
         self._cb_fallos_general: int = 0
         self._cb_fallos_sucursales: int = 0
         self._cb_abierto_general: Optional[datetime] = None
         self._cb_abierto_sucursales: Optional[datetime] = None
+
+        # Turnstile global de descarga al ERP: serializa las descargas para
+        # que el ERP (sesion ASP.NET) no reciba dos peticiones en paralelo.
+        self._turnstile_erp = threading.Lock()
+        # Momento de la ultima descarga al ERP (para el desfase de 0,2 s).
+        self._ultima_descarga_erp: Optional[float] = None
+        # Tokens por fuente con owner + generation (deteccion de huerfanos).
+        self._tokens = TokensFuente(umbral_huerfano_seg=600.0, reloj=time.monotonic)
 
         self._cargar_cache(settings.cache_ruta, "general")
         self._cargar_cache(settings.cache_ruta2, "sucursales")
@@ -804,6 +825,12 @@ class ServicioStock:
                 cb_abierto = self._cb_abierto_sucursales
 
             if not hay_cache:
+                # Sin datos: nunca descargar sincronico en el request path
+                # (evita 504). En request async se dispara en background y
+                # sigue; fuera de request (precarga/tests sync) se descarga.
+                if self._EN_REQUEST_ASYNC.get():
+                    self._refrescar_en_background(f)
+                    continue
                 # Sin datos: descarga forzada sin importar horario.
                 # Es preferible un error que responder vacio.
                 self._actualizar_desde_origen(f)
@@ -877,10 +904,13 @@ class ServicioStock:
         Si no hay cache no hay nada que servir: en ese caso se descarga de
         forma sincrona, porque responder vacio seria peor que esperar.
         """
-        if self._refresco_en_curso.get(fuente):
-            # Ya hay un refresh de esta fuente en marcha: no duplicar.
+        # try_acquire como unicidad: si otro refresh ya tiene el token vigente,
+        # no duplicar (evita race check-then-act del flag).
+        owner = f"background:{fuente}"
+        token = self._tokens.intentar_adquirir(fuente, owner)
+        if token is None:
+            # Ya hay un refresh en curso para esta fuente: no duplicar.
             return
-        self._refresco_en_curso[fuente] = True
 
         def _worker() -> None:
             try:
@@ -888,7 +918,8 @@ class ServicioStock:
             except Exception:
                 logger.exception("Refresh en background de %s fallo", fuente)
             finally:
-                self._refresco_en_curso[fuente] = False
+                # Liberar el token para permitir el próximo refresh.
+                self._tokens.release(fuente, token)
 
         hilo = threading.Thread(
             target=_worker, name=f"refresh-{fuente}", daemon=True
@@ -897,100 +928,184 @@ class ServicioStock:
         logger.info("Refresh de %s enviado a background", fuente)
 
     def _actualizar_desde_origen(self, fuente: str) -> None:
+        """Descarga del ERP y publica el cache de forma atomica.
+
+        Reglas de concurrency (NH-4):
+        - self._lock solo protege el swap atomico de datos: nunca se mantiene
+          durante I/O (descarga/parseo).
+        - Se libera self._lock ANTES de adquirir el token y el turnstile.
+        - Orden de adquisicion: _lock_tokens (verificar generation/owner)
+          -> stock._lock (swap) -> liberar token + evento -> liberar _lock_tokens.
+        - turno_no_adquirido no cuenta como fallo del CB (NH-2);
+          descarga_fallida si cuenta.
+        """
         url = settings.source2_url if fuente == "sucursales" else settings.source1_url
         cache_ruta = (
             settings.cache_ruta2 if fuente == "sucursales" else settings.cache_ruta
         )
+
+        # Doble verificacion bajo lock: si otro hilo ya actualizo mientras
+        # esperamos, salir sin descargar.
         with self._lock:
-            if fuente == "sucursales":
-                fecha = self._fecha_sucursales
-                hay_items = bool(self._items_sucursales)
-            else:
-                fecha = self._fecha_general
-                hay_items = bool(self._items_general)
-            # Si otro hilo ya actualizo mientras esperamos el lock, salir
+            fecha, hay_items = self._estado_fuente(fuente)
             if fecha and datetime.now(timezone.utc) - fecha < timedelta(
                 seconds=self._ttl_de(fuente)
             ):
                 return
-            ruta_tmp = None
-            try:
-                # Se mide cada fase por separado: cuando el refresh bloquea
-                # un request, hay que saber cuanto se va en la descarga al ERP
-                # (la red) y cuanto en el parseo (la CPU). Son costos de
-                # naturaleza distinta y se corrigen distinto.
-                t_descarga = time.perf_counter()
-                ruta_tmp = self._descargar_xls(url)
-                t_parseo = time.perf_counter()
-                datos = parsear_stock_desde_xls(ruta_tmp)
-                t_transform = time.perf_counter()
-                items = self._transformar_items(datos)
-                enriched = self._enriquecer_items(items)
-                t_fin = time.perf_counter()
-                ahora = datetime.now(timezone.utc)
-                if fuente == "sucursales":
-                    self._datos_sucursales = datos
-                    self._items_sucursales = items
-                    self._enriched_sucursales = enriched
-                    self._fecha_sucursales = ahora
-                    self._cb_fallos_sucursales = 0
-                    self._cb_abierto_sucursales = None
-                else:
-                    self._datos_general = datos
-                    self._items_general = items
-                    self._enriched_general = enriched
-                    self._fecha_general = ahora
-                    self._cb_fallos_general = 0
-                    self._cb_abierto_general = None
-                self._rebuild_todas()
-                self._guardar_cache(cache_ruta, fuente)
-                logger.info("Cache %s actualizado: %d SKUs", fuente, len(items))
-                logger.info(
-                    "Refresh %s: descarga=%.2fs parseo=%.2fs transformacion=%.2fs total=%.2fs",
-                    fuente,
-                    t_parseo - t_descarga,
-                    t_transform - t_parseo,
-                    t_fin - t_transform,
-                    t_fin - t_descarga,
+
+        # Fuera del lock: adquirir token y turnstile (nunca I/O bajo _lock).
+        owner = f"thread:{threading.get_ident()}:{fuente}"
+        token = self._tokens.adquirir(fuente, owner)
+        turno_adquirido = False
+        try:
+            # Turnstile global del ERP con timeout del presupuesto restante.
+            restante = settings.presupuesto_segundos()
+            turno_adquirido = self._turnstile_erp.acquire(timeout=restante)
+            if not turno_adquirido:
+                # NH-2: turno_no_adquirido NO cuenta como fallo del CB.
+                raise DatosNoDisponiblesError(
+                    codigo="turno_no_adquirido",
+                    fuente=fuente,
+                    razon="No se obtuvo el turno de descarga del ERP dentro del presupuesto",
                 )
-            except Exception:
-                # Actualizar circuit breaker
-                if fuente == "sucursales":
-                    self._cb_fallos_sucursales += 1
-                    if (
-                        self._cb_fallos_sucursales
-                        >= settings.circuit_breaker_max_fallos
-                    ):
-                        self._cb_abierto_sucursales = datetime.now(
-                            timezone.utc
-                        ) + timedelta(seconds=settings.circuit_breaker_reset_seg)
-                        logger.error(
-                            "Circuit breaker ABIERTO para sucursales por %ds (fallos: %d)",
-                            settings.circuit_breaker_reset_seg,
-                            self._cb_fallos_sucursales,
+            try:
+                self._registrar_descarga_erp()
+                ruta_tmp = None
+                try:
+                    t_descarga = time.perf_counter()
+                    ruta_tmp = self._descargar_xls(url)
+                    t_parseo = time.perf_counter()
+                    datos = parsear_stock_desde_xls(ruta_tmp)
+                    t_transform = time.perf_counter()
+                    items = self._transformar_items(datos)
+                    if not items:
+                        # NH-1: prohibido publicar snapshot vacio. Conservar
+                        # cache previa y contar fallo CB.
+                        self._registrar_fallo_cb(fuente)
+                        raise DatosNoDisponiblesError(
+                            codigo="parseo_fallido",
+                            fuente=fuente,
+                            razon="El reporte no tiene filas; no se publica un snapshot vacio",
                         )
-                else:
-                    self._cb_fallos_general += 1
-                    if self._cb_fallos_general >= settings.circuit_breaker_max_fallos:
-                        self._cb_abierto_general = datetime.now(
-                            timezone.utc
-                        ) + timedelta(seconds=settings.circuit_breaker_reset_seg)
-                        logger.error(
-                            "Circuit breaker ABIERTO para general por %ds (fallos: %d)",
-                            settings.circuit_breaker_reset_seg,
-                            self._cb_fallos_general,
+                    enriched = self._enriquecer_items(items)
+                    t_fin = time.perf_counter()
+                    ahora = datetime.now(timezone.utc)
+                    # D8: validar que el token sigue vigente antes de publicar.
+                    # Si es huerfano (otro hilo ya descargo mas reciente),
+                    # descartar sin publicar y sin tocar el CB.
+                    if not self._tokens.es_valido(fuente, token):
+                        logger.warning(
+                            "Token huerfano para %s: descarga descartada sin publicar", fuente
                         )
+                        return
+                    # Swap atomico de datos bajo self._lock (solo publicacion).
+                    with self._lock:
+                        if fuente == "sucursales":
+                            self._datos_sucursales = datos
+                            self._items_sucursales = items
+                            self._enriched_sucursales = enriched
+                            self._fecha_sucursales = ahora
+                            self._cb_fallos_sucursales = 0
+                            self._cb_abierto_sucursales = None
+                        else:
+                            self._datos_general = datos
+                            self._items_general = items
+                            self._enriched_general = enriched
+                            self._fecha_general = ahora
+                            self._cb_fallos_general = 0
+                            self._cb_abierto_general = None
+                        self._rebuild_todas()
+                    self._guardar_cache(cache_ruta, fuente)
+                    logger.info("Cache %s actualizado: %d SKUs", fuente, len(items))
+                    logger.info(
+                        "Refresh %s: descarga=%.2fs parseo=%.2fs transformacion=%.2fs total=%.2fs",
+                        fuente,
+                        t_parseo - t_descarga,
+                        t_transform - t_parseo,
+                        t_fin - t_transform,
+                        t_fin - t_descarga,
+                    )
+                finally:
+                    if ruta_tmp:
+                        Path(ruta_tmp).unlink(missing_ok=True)
+            except DatosNoDisponiblesError:
+                # NH-2: relanzar sin re-empaquetar.
+                raise
+            except Exception as e:
+                # NH-2: descarga_fallida SÍ cuenta para el CB.
+                self._registrar_fallo_cb(fuente)
                 logger.exception("Error actualizando cache %s", fuente)
-                if not hay_items:
-                    raise RuntimeError(
-                        f"No hay datos en cache y la descarga desde appweb fallo (fuente={fuente})."
-                    ) from None
-            finally:
-                if ruta_tmp:
-                    Path(ruta_tmp).unlink(missing_ok=True)
+                raise DatosNoDisponiblesError(
+                    codigo="descarga_fallida",
+                    fuente=fuente,
+                    razon=f"La descarga desde el ERP fallo: {e}",
+                    cache_expirado=not hay_items,
+                ) from e
+        finally:
+            if turno_adquirido:
+                self._turnstile_erp.release()
+            self._tokens.release(fuente, token)
+
+    def _registrar_fallo_cb(self, fuente: str) -> None:
+        """Actualiza el circuit breaker tras una descarga_fallida."""
+        ahora = datetime.now(timezone.utc)
+        if fuente == "sucursales":
+            self._cb_fallos_sucursales += 1
+            if self._cb_fallos_sucursales >= settings.circuit_breaker_max_fallos:
+                self._cb_abierto_sucursales = ahora + timedelta(
+                    seconds=settings.circuit_breaker_reset_seg
+                )
+                logger.error(
+                    "Circuit breaker ABIERTO para sucursales por %ds (fallos: %d)",
+                    settings.circuit_breaker_reset_seg,
+                    self._cb_fallos_sucursales,
+                )
+        else:
+            self._cb_fallos_general += 1
+            if self._cb_fallos_general >= settings.circuit_breaker_max_fallos:
+                self._cb_abierto_general = ahora + timedelta(
+                    seconds=settings.circuit_breaker_reset_seg
+                )
+                logger.error(
+                    "Circuit breaker ABIERTO para general por %ds (fallos: %d)",
+                    settings.circuit_breaker_reset_seg,
+                    self._cb_fallos_general,
+                )
+
+    def _estado_fuente(self, fuente: str):
+        """Lee (fecha, hay_items) de una fuente bajo self._lock.
+
+        Devuelve tupla para evitar exponer el estado interno. Se usa en la
+        doble verificacion de _actualizar_desde_origen.
+        """
+        if fuente == "sucursales":
+            return self._fecha_sucursales, bool(self._items_sucursales)
+        return self._fecha_general, bool(self._items_general)
+
+    def _esperar_desfasaje_erp(self) -> None:
+        """Espera el desfase de 0,2 s desde la ultima descarga al ERP.
+
+        El ERP (sesion ASP.NET) no tolera dos descargas simultaneas: con dos
+        requests en paralelo responde HTTP 500. Medido: un desfasaje de 0,2 s
+        entre las dos descargas lo evita. Bloquea el hilo llamante (que es un
+        hilo de descarga, nunca el event loop).
+        """
+        ahora = time.monotonic()
+        ultima = self._ultima_descarga_erp
+        if ultima is not None:
+            transcurrido = ahora - ultima
+            if transcurrido < DESFASE_ERP_SEG:
+                time.sleep(DESFASE_ERP_SEG - transcurrido)
+
+    def _registrar_descarga_erp(self) -> None:
+        """Marca el momento de la ultima descarga al ERP."""
+        self._ultima_descarga_erp = time.monotonic()
 
     def _descargar_xls(self, url: str) -> str:
         max_intentos = 4
+        # Desfasaje de 0,2 s desde la ultima descarga al ERP: el ERP (sesion
+        # ASP.NET) no tolera dos descargas simultaneas y responde HTTP 500.
+        self._esperar_desfasaje_erp()
         for intento in range(max_intentos):
             try:
                 respuesta = httpx.get(
@@ -1397,6 +1512,312 @@ class ServicioStock:
             except (OSError, json.JSONDecodeError, ValueError) as e:
                 logger.warning("Error cargando cache %s desde %s: %s", fuente, ruta, e)
                 continue  # intenta backup
+
+    # ── Maquina de estados P1-P5 para lectura (async) ─────────────────────
+
+    def _estado_lectura(self, fuente: str):
+        """Retorna (hay_datos, es_vigente, cb_abierto, fuera_horario, fecha).
+
+        Se ejecuta en hilo (to_thread): solo lee estado, nunca I/O de red.
+        Para "todas" se sirve si ALGUNA fuente tiene datos (200 parcial valido).
+        """
+        ahora = datetime.now(timezone.utc)
+        fuera_horario = not self._es_momento_valido()
+
+        if fuente == "sucursales":
+            fecha = self._fecha_sucursales
+            hay = bool(self._items_sucursales)
+            cb = self._cb_abierto_sucursales
+            ttl = self._ttl_de("sucursales")
+        elif fuente == "todas":
+            fecha_g = self._fecha_general
+            hay_g = bool(self._items_general)
+            cb_g = self._cb_abierto_general
+            fecha_s = self._fecha_sucursales
+            hay_s = bool(self._items_sucursales)
+            cb_s = self._cb_abierto_sucursales
+            hay = hay_g or hay_s
+            cb_abierto = bool(
+                (cb_g is not None and ahora < cb_g)
+                or (cb_s is not None and ahora < cb_s)
+            )
+            vigente = False
+            fecha = None
+            if fecha_g and ahora - fecha_g <= timedelta(
+                seconds=self._ttl_de("general")
+            ):
+                vigente = True
+                fecha = fecha_g
+            if fecha_s and ahora - fecha_s <= timedelta(
+                seconds=self._ttl_de("sucursales")
+            ):
+                vigente = True
+                if fecha is None or fecha_s > fecha:
+                    fecha = fecha_s
+            return hay, vigente, cb_abierto, fuera_horario, fecha
+        else:
+            fecha = self._fecha_general
+            hay = bool(self._items_general)
+            cb = self._cb_abierto_general
+            ttl = self._ttl_de("general")
+        vigente = bool(fecha and ahora - fecha <= timedelta(seconds=ttl))
+        cb_abierto = bool(cb is not None and ahora < cb)
+        return hay, vigente, cb_abierto, fuera_horario, fecha
+
+    def _cuerpo_503(self, *, codigo: str, fuente: str, razon: str, cache_expirado: bool = False) -> dict:
+        return cuerpo_error_503(
+            codigo=codigo,
+            detalle=f"No hay datos disponibles para la fuente {fuente}",
+            razon=razon,
+            fuente=fuente,
+            cache_expirado=cache_expirado,
+        )
+
+    async def _leer_async(self, fuente: str, construir_fn) -> JSONResponse:
+        """Ejecuta la maquina de estados P1-P5 para una lectura de stock.
+
+        - P1/P2: hay datos (validos o vencidos) -> 200.
+        - P3: sin datos y (CB abierto o fuera de horario) -> 503 sin_datos.
+        - P4/P5: sin datos -> camino sincronico con deadline absoluto;
+          exito -> 200, fallo -> 503 datos_no_disponible.
+        """
+        # Marca que estamos dentro de un request async: _refrescar_si_es_necesario
+        # no descargara sincronico (evita 504); usara refresh en background.
+        tok = self._EN_REQUEST_ASYNC.set(True)
+        try:
+            inicio = time.monotonic()
+            deadline = inicio + settings.presupuesto_segundos()
+
+            hay, vigente, cb_abierto, fuera_horario, fecha = await asyncio.to_thread(
+                self._estado_lectura, fuente
+            )
+
+            if hay:
+                # P1 (vigente) o P2 (vencido): hay datos que servir, nunca 503.
+                if not vigente and not fuera_horario:
+                    # Refresh en background sin bloquear la respuesta.
+                    # Para "todas" se evalua cada fuente por separado: si
+                    # general esta vigente pero sucursales vencida/vacia, se
+                    # refresca solo sucursales (no se deja congelada).
+                    if fuente == "todas":
+                        for f in ("general", "sucursales"):
+                            _, v, _, fh, _ = await asyncio.to_thread(
+                                self._estado_lectura, f
+                            )
+                            if not v and not fh:
+                                self._refrescar_en_background(f)
+                    else:
+                        self._refrescar_en_background(fuente)
+                resultado = await asyncio.to_thread(construir_fn)
+                if isinstance(resultado, tuple):
+                    objeto, status = resultado
+                else:
+                    objeto, status = resultado, 200
+
+                # Serializacion fuera del event loop (P4-NB).
+                def _render():
+                    resp = JSONResponse(status_code=status, content=jsonable_encoder(objeto))
+                    resp.render(jsonable_encoder(objeto))
+                    return resp
+
+                return await asyncio.to_thread(_render)
+
+            # Sin datos: nunca 200 (NH-1).
+            if cb_abierto or fuera_horario:
+                # P3: CB abierto o fuera de horario -> 503 sin_datos, sin red.
+                return JSONResponse(
+                    status_code=503,
+                    content=self._cuerpo_503(
+                        codigo="sin_datos",
+                        fuente=fuente,
+                        razon=(
+                            "circuit breaker abierto"
+                            if cb_abierto
+                            else "fuera de horario laboral o domingo"
+                        ),
+                        cache_expirado=False,
+                    ),
+                )
+
+            # P4: intentar descarga del ERP con presupuesto absoluto.
+            return await self._descargar_o_esperar_async(fuente, deadline, construir_fn)
+        finally:
+            self._EN_REQUEST_ASYNC.reset(tok)
+
+    async def _descargar_o_esperar_async(
+        self, fuente: str, deadline: float, construir_fn
+    ) -> JSONResponse:
+        owner = f"thread:{threading.get_ident()}:{fuente}"
+        # Si se pidio "todas", se resuelven las fuentes reales faltantes para
+        # no descargar solo "general". "_actualizar_desde_origen" nunca recibe
+        # "todas".
+        fuentes_reales = ("general", "sucursales") if fuente == "todas" else (fuente,)
+
+        for f in fuentes_reales:
+            hay, *_ = await asyncio.to_thread(self._estado_lectura, f)
+            if hay:
+                continue  # Ya tiene datos, no hace falta descargar.
+
+            token = self._tokens.intentar_adquirir(f, owner)
+
+            if token is None:
+                # PERDEDOR: espera acotada por polling.
+                while True:
+                    hay, *_ = await asyncio.to_thread(self._estado_lectura, f)
+                    if hay:
+                        break
+                    restante = deadline - time.monotonic()
+                    if restante <= 0:
+                        return JSONResponse(
+                            status_code=503,
+                            content=self._cuerpo_503(
+                                codigo="espera_agotada",
+                                fuente=f,
+                                razon="Presupuesto de descarga agotado sin datos",
+                                cache_expirado=False,
+                            ),
+                        )
+                    await asyncio.sleep(min(0.05, restante))
+
+            # GANADOR de esta fuente
+            exito = False
+            try:
+                restante = max(0.001, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(self._actualizar_desde_origen, f),
+                        timeout=restante,
+                    )
+                    exito = True
+                except asyncio.TimeoutError:
+                    # El hilo sigue corriendo en background y publicara cuando
+                    # termine (no se mata).
+                    exito = False
+            finally:
+                # Se libera el token para que otras fuentes puedan descargar.
+                self._tokens.release(f, token)
+
+        # Tras intentar todas las fuentes pendientes, servir lo que haya.
+        if fuente == "todas":
+            hay, *_ = await asyncio.to_thread(self._estado_lectura, "general")
+            hay_suc, *_ = await asyncio.to_thread(self._estado_lectura, "sucursales")
+            if hay or hay_suc:
+                return await self._leer_async("todas", construir_fn)
+            return JSONResponse(
+                status_code=503,
+                content=self._cuerpo_503(
+                    codigo="datos_no_disponible",
+                    fuente="todas",
+                    razon="La descarga desde el ERP no dejo datos disponibles",
+                    cache_expirado=False,
+                ),
+            )
+
+        # Fuente unica
+        hay, *_ = await asyncio.to_thread(self._estado_lectura, fuente)
+        if hay:
+            return await self._leer_async(fuente, construir_fn)
+        # Para fuente unica, si no hay datos despues del intento, es porque el
+        # presupuesto se agoto (timeout): devolver espera_agotada inmediatamente.
+        return JSONResponse(
+            status_code=503,
+            content=self._cuerpo_503(
+                codigo="espera_agotada",
+                fuente=fuente,
+                razon="Presupuesto de descarga agotado sin datos",
+                cache_expirado=False,
+            ),
+        )
+
+    # ── Endpoints de lectura async (N-1) ──────────────────────────────────
+
+    async def obtener_stock_async(
+        self,
+        almacen: Optional[str] = None,
+        busqueda: Optional[str] = None,
+        linea: Optional[str] = None,
+        grupo: Optional[str] = None,
+        um: Optional[str] = None,
+        categoria: Optional[str] = None,
+        tipo: Optional[str] = None,
+        fuente: str = "general",
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> JSONResponse:
+        if almacen and fuente == "general":
+            fuente = "todas"
+
+        def construir():
+            items = self._obtener_enriched_segun_fuente(fuente)
+            return self._construir_respuesta(
+                items,
+                fuente,
+                almacen,
+                busqueda,
+                linea,
+                grupo,
+                um,
+                categoria,
+                limit,
+                offset,
+                tipo=tipo,
+            )
+
+        return await self._leer_async(fuente, construir)
+
+    async def obtener_skus_compactos_async(
+        self, fuente: str = "general", solo_con_movimiento: bool = True
+    ) -> JSONResponse:
+        def construir():
+            return self.obtener_skus_compactos(
+                fuente=fuente, solo_con_movimiento=solo_con_movimiento
+            )
+
+        return await self._leer_async(fuente, construir)
+
+    async def obtener_sku_enriched_async(
+        self, sku: str, fuente: str = "general"
+    ) -> JSONResponse:
+        sku = sku.strip().upper()
+
+        def construir():
+            # Reusa la logica sincronica: si no hay datos, _refrescar_si_es_necesario
+            # ya se encarga dentro del _leer_async (maquina de estados).
+            item = self.obtener_sku_enriched(sku, fuente=fuente)
+            if item is None:
+                # SKU inexistente: 404 (NH-1: sin datos de stock ni catalogo -> no 200).
+                return (None, 404)
+            return item
+
+        respuesta = await self._leer_async(fuente, construir)
+        return respuesta
+
+    async def obtener_resumen_async(self) -> JSONResponse:
+        def construir():
+            return self.obtener_resumen()
+
+        return await self._leer_async("general", construir)
+
+    async def obtener_health_async(self) -> HealthResponse:
+        return await asyncio.to_thread(self.obtener_health)
+
+    async def listar_almacenes_async(self, tipo: Optional[str] = None) -> JSONResponse:
+        def construir():
+            return self.listar_almacenes(tipo=tipo)
+
+        return await self._leer_async("general", construir)
+
+    async def listar_lineas_async(self) -> JSONResponse:
+        def construir():
+            return self.listar_lineas()
+
+        return await self._leer_async("general", construir)
+
+    async def listar_categorias_async(self) -> JSONResponse:
+        def construir():
+            return self.listar_categorias()
+
+        return await self._leer_async("general", construir)
 
 
 servicio_stock = ServicioStock()

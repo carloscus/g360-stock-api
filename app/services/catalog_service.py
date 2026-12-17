@@ -109,9 +109,11 @@ class CatalogService:
         return (datetime.now(timezone.utc) - self._fecha_carga) > timedelta(seconds=settings.catalogo_ttl_segundos)
 
     def buscar(self, sku: str) -> dict | None:
-        """Busca un SKU en el catálogo. Si está stale, intenta refrescar
-        con cooldown anti-storm (nunca bloquea la lectura)."""
-        self._refrescar_si_es_stale()
+        """Busca un SKU en el catalogo en memoria (solo lectura).
+
+        N-A: el refresh del catalogo queda en la precarga/background del
+        lifespan; buscar nunca toca la red ni bloquea la lectura del request.
+        """
         return self._catalog.get(sku.strip().upper())
 
     def _refrescar_si_es_stale(self) -> None:

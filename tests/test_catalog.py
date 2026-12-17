@@ -316,33 +316,66 @@ class TestSkuSinStock:
             }
         }
         cat._fecha_carga = None
-        # Vaciar stock para que el fallback sea el unico camino
-        servicio_stock._items_general = []
-        servicio_stock._items_sucursales = []
-        servicio_stock._enriched_general = []
-        servicio_stock._enriched_sucursales = []
-        servicio_stock._rebuild_todas()
+        # Vaciar stock para que el fallback sea el unico camino (sin contaminar el singleton).
+        orig_items_g = servicio_stock._items_general
+        orig_items_s = servicio_stock._items_sucursales
+        orig_enr_g = servicio_stock._enriched_general
+        orig_enr_s = servicio_stock._enriched_sucursales
+        orig_fecha_g = servicio_stock._fecha_general
+        orig_fecha_s = servicio_stock._fecha_sucursales
+        orig_refrescar = servicio_stock._refrescar_si_es_necesario
+        try:
+            servicio_stock._items_general = []
+            servicio_stock._items_sucursales = []
+            servicio_stock._enriched_general = []
+            servicio_stock._enriched_sucursales = []
+            servicio_stock._refrescar_si_es_necesario = lambda *a, **k: None
+            servicio_stock._rebuild_todas()
 
-        item = servicio_stock.obtener_sku_enriched("76250")
-        assert item is not None
-        assert item.sin_stock is True
-        assert item.almacenes == []
-        assert item.un_bx == 28
-        assert item.precio == 17.77
-        assert item.sku == "76250"
+            item = servicio_stock.obtener_sku_enriched("76250")
+            assert item is not None
+            assert item.sin_stock is True
+            assert item.almacenes == []
+            assert item.un_bx == 28
+            assert item.precio == 17.77
+            assert item.sku == "76250"
+        finally:
+            servicio_stock._items_general = orig_items_g
+            servicio_stock._items_sucursales = orig_items_s
+            servicio_stock._enriched_general = orig_enr_g
+            servicio_stock._enriched_sucursales = orig_enr_s
+            servicio_stock._fecha_general = orig_fecha_g
+            servicio_stock._fecha_sucursales = orig_fecha_s
+            servicio_stock._refrescar_si_es_necesario = orig_refrescar
+            servicio_stock._rebuild_todas()
 
     def test_sku_inexistente_devuelve_none(self):
         from app.services.catalog_service import catalog_service as cat
         from app.services.s1_service import servicio_stock
 
         cat._catalog = {}
-        servicio_stock._items_general = []
-        servicio_stock._items_sucursales = []
-        servicio_stock._enriched_general = []
-        servicio_stock._enriched_sucursales = []
-        servicio_stock._rebuild_todas()
+        orig_items_g = servicio_stock._items_general
+        orig_items_s = servicio_stock._items_sucursales
+        orig_enr_g = servicio_stock._enriched_general
+        orig_enr_s = servicio_stock._enriched_sucursales
+        orig_fecha_g = servicio_stock._fecha_general
+        orig_fecha_s = servicio_stock._fecha_sucursales
+        try:
+            servicio_stock._items_general = []
+            servicio_stock._items_sucursales = []
+            servicio_stock._enriched_general = []
+            servicio_stock._enriched_sucursales = []
+            servicio_stock._rebuild_todas()
 
-        assert servicio_stock.obtener_sku_enriched("ZZZZZ99") is None
+            assert servicio_stock.obtener_sku_enriched("ZZZZZ99") is None
+        finally:
+            servicio_stock._items_general = orig_items_g
+            servicio_stock._items_sucursales = orig_items_s
+            servicio_stock._enriched_general = orig_enr_g
+            servicio_stock._enriched_sucursales = orig_enr_s
+            servicio_stock._fecha_general = orig_fecha_g
+            servicio_stock._fecha_sucursales = orig_fecha_s
+            servicio_stock._rebuild_todas()
 
     def test_sku_en_stock_sin_cambiar_flags(self):
         """Un SKU presente en el reporte no debe marcar sin_stock."""
@@ -1552,12 +1585,14 @@ class TestStockCompacto:
         from datetime import datetime, timezone
 
         original = servicio_stock._enriched_general
+        original_items = servicio_stock._items_general
         original_refrescar = servicio_stock._refrescar_si_es_necesario
         original_fecha = servicio_stock._fecha_general
         try:
             servicio_stock._refrescar_si_es_necesario = lambda *a, **k: None
             servicio_stock._fecha_general = datetime.now(timezone.utc)
             servicio_stock._enriched_general = self._items()
+            servicio_stock._items_general = self._items()
 
             respuesta = client.get("/api/v1/stock/skus")
             assert respuesta.status_code == 200
@@ -1573,6 +1608,7 @@ class TestStockCompacto:
             assert "almacenes" not in item
         finally:
             servicio_stock._enriched_general = original
+            servicio_stock._items_general = original_items
             servicio_stock._refrescar_si_es_necesario = original_refrescar
             servicio_stock._fecha_general = original_fecha
 

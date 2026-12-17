@@ -15,5 +15,5 @@ router = APIRouter(tags=["resumen"])
     description="Devuelve indicadores clave del reporte: total de SKU, "
     "productos con y sin stock, predespachados, y detalle por almacen.",
 )
-def obtener_resumen() -> ResumenStock:
-    return servicio_stock.obtener_resumen()
+async def obtener_resumen() -> ResumenStock:
+    return await servicio_stock.obtener_resumen_async()

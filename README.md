@@ -93,17 +93,15 @@ sequenceDiagram
 
     FE->>API: GET /stock?almacen=S5
     API->>API: _refrescar_si_es_necesario()
-    alt Cache vigente (<10 min)
+    alt Cache vigente (< TTL: 4h general / 24h sucursales)
         API-->>FE: Datos enriquecidos (cache)
-    else Cache vencido + horario válido
-        API->>SOURCE: Descargar XLS (1x)
-        SOURCE-->>API: XLS response
-        API->>API: Parsear + transformar
-        API->>API: Enriquecer con catálogo
-        API->>API: Guardar cache + .bak
-        API-->>FE: Datos frescos
-    else Cache vencido + fuera de horario
-        API-->>FE: Cache viejo (cache_expirado=true)
+    else Cache vencido + horario valido (L-S 7:00-22:59 Lima)
+        API-->>FE: Cache vencido (cache_expirado=true), ~2 ms
+        API->>API: Descarga XLS en background (1x, turnstile + token)
+    else Cache vencido + fuera de horario / domingo
+        API-->>FE: Cache viejo (cache_expirado=true), sin red
+    else Sin datos (maquina P1-P5)
+        API-->>FE: 503 estructurado (codigo, detail, razon, fuente)
     end
 
     Note over API,GH: Catálogo auto-refresh cada 6h (3 intentos + cooldown anti-storm)
@@ -137,7 +135,7 @@ sequenceDiagram
 
 | Parámetro | Tipo | Default | Descripción |
 |-----------|------|---------|-------------|
-| `fuente` | string | `general` | `general`, `sucursales`, `todas` |
+| `fuente` | `general`\|`sucursales`\|`todas` | `general` | `general`, `sucursales`, `todas` (validado; cualquier otro valor devuelve 422) |
 | `solo_con_movimiento` | bool | `true` | Omite SKUs sin stock y sin compromiso |
 
 Devuelve, por SKU: `descripcion`, `um`, `um_nombre`, `linea`, `linea_id`, `grupo`,
@@ -178,7 +176,7 @@ almacén).
 | `categoria` | string | `VINIBALL` | Filtrar por categoría de negocio |
 | `tipo` | string | `venta`, `mktd` | Filtrar por tipo de almacén |
 | `um` | string | `UND`, `KGR` | Filtrar por unidad de medida |
-| `fuente` | string | `general`, `sucursales`, `todas` | Fuente de datos (default: general) |
+| `fuente` | `general`\|`sucursales`\|`todas` | `general`, `sucursales`, `todas` | Fuente de datos (default: general; validado, 422 si otro valor) |
 | `limit` | int | `100` | Máximo de items (max 5000) |
 | `offset` | int | `100` | Paginación |
 
@@ -433,11 +431,7 @@ El **84% del refresh es la descarga**, no el CPU. Por eso el arreglo de raiz,
 si toca al refresh, apunta a reducir la dependencia del ERP y no a hacer el
 proceso asincrono.
 
-Se evaluo y **se descarto** precargar el stock en background al arrancar: con
-el disco efimero de Render el primer request pagaba 7,79 s, y la precarga
-lo dejo en 6,84 s (2,7%, dentro del ruido). La razon es que el lock con doble
-verificacion ya serializaba las descargas y evitaba duplicados: la precarga
-solo cambia *quien* inicia la descarga, no cuanto espera el usuario.
+Se evaluo y **se descarto** (variante experimental de medicion antigua) precargar el stock en background al arrancar con un `await` que bloqueara el lifespan: eso habria bloqueado el healthcheck de Render. La precarga actual usa `asyncio.create_task` (ver "Arranque en frio"), con lo que no bloquea el arranque ni el healthcheck.
 ---
 
 ## Configuración
@@ -550,13 +544,11 @@ para que ambas vias instalen lo mismo.
 | Camino | Latencia |
 |---|---|
 | Cache vigente | 16-42 ms |
-| Cache vencido, dentro de horario laboral (L-S 7:00-22:59 Lima) | el request que dispara el refresh **espera** la descarga al ERP: ~7,5 s |
+| Cache vencido, dentro de horario laboral (L-S 7:00-22:59 Lima) | ~2 ms (se sirve cache vencido con cache_expirado=true; el refresh corre en background, no lo espera el request) |
 | Cache vencido, fuera de horario | ~20 ms (se sirve el cache vencido) |
 | Cold start (el dyno dormio) | ~10-15 s (lifespan + catalogo) |
 
-El refresh es bloqueante y sincronico, pero el lock con doble verificacion
-garantiza que **solo un request** dispare la descarga: el resto espera el lock
-y sale rapido con el cache ya fresco.
+El refresh se dispara en background (create_task) y no bloquea el request: el request responde ~2 ms con el cache vencido. El turnstile global con token+generation garantiza que **solo un request/hilo** dispare la descarga al ERP; el resto espera acotado por el deadline y, si se agota, responde 503 (nunca 504).
 
 ---
 

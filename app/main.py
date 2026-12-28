@@ -59,6 +59,16 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._global_ventana_state: tuple[float, int] = (0.0, 0)
         self._lock = threading.Lock()
 
+    def reset(self) -> None:
+        """Reinicia contadores de rate limit (ventana por IP y global).
+
+        Metodo publico para tests: evita tocar atributos privados desde
+        conftest.
+        """
+        with self._lock:
+            self._ventanas.clear()
+            self._global_ventana_state = (0.0, 0)
+
     @staticmethod
     def _parsear_limite(limite: str) -> tuple[int, int]:
         """Convierte '60/minute' en (60, 60). Soporta second/minute/hour."""
@@ -255,7 +265,7 @@ async def datos_no_disponibles_handler(request, exc: DatosNoDisponiblesError):
         status_code=503,
         content=cuerpo_error_503(
             codigo=exc.codigo,
-            detalle=str(exc),
+            detalle=f"No hay datos disponibles para la fuente {exc.fuente}",
             razon=exc.razon,
             fuente=exc.fuente,
             cache_expirado=exc.cache_expirado,

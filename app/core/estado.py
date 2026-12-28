@@ -20,6 +20,23 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
+import logging
+
+logger = logging.getLogger(__name__)
+
+# Conjunto cerrado de codigos 503 del contrato de resiliencia. Cualquier otro
+# codigo se mapea a datos_no_disponible (no se filtra al cliente).
+CODIGOS_503 = frozenset(
+    {
+        "sin_datos",
+        "datos_no_disponible",
+        "espera_agotada",
+        "parseo_fallido",
+        "turno_no_adquirido",
+        "descarga_fallida",
+    }
+)
+
 
 class EstadoLectura(Enum):
     P1_DATOS_VALIDOS = "p1_datos_validos"  # cache vigente -> 200
@@ -67,6 +84,12 @@ def cuerpo_error_503(
         "razon": razon,
         "fuente": fuente,
     }
+    if codigo not in CODIGOS_503:
+        logger.warning(
+            "Codigo 503 no valido '%s' mapeado a 'datos_no_disponible'", codigo
+        )
+        codigo = "datos_no_disponible"
+        cuerpo["codigo"] = codigo
     if cache_expirado:
         cuerpo["metadata"] = {"cache_expirado": True}
     return cuerpo

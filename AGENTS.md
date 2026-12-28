@@ -96,7 +96,7 @@ y que evitan romper el comportamiento de cache.
     `asyncio.to_thread` para descarga/parseo y polling acotado por deadline para
     perdedores (no `threading.Event.wait`).
   - `DatosNoDisponiblesError` (`app/core/excepciones.py`) se traduce en un único
-    handler en `app/main.py` → 503 con cuerpo `{codigo, detalle, razon, fuente}`.
+    handler en `app/main.py` → 503 con cuerpo `{codigo, detail, razon, fuente}`.
   - `turno_no_adquirido`/`espera_agotada` no cuentan como fallo del circuit
     breaker; `descarga_fallida` y `parseo_fallido` sí.
   - No se publica snapshot vacío (XLS sin filas): `parseo_fallido`, se conserva

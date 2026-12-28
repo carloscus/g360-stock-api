@@ -156,8 +156,17 @@ class TestRefreshEnBackground:
 
 
 class TestMetadataDelCacheVencido:
-    def test_cache_expirado_se_informa(self, _cache_vencido):
+    def test_cache_expirado_se_informa(self, _cache_vencido, monkeypatch):
         """El consumidor debe poder saber que el dato no es fresco."""
+        # CB abierto para que _refrescar_si_es_necesario no descargue en
+        # background y publique fecha nueva (el stub del conftest es rapido y
+        # reemplazaria la fecha vieja antes de construir la respuesta).
+        monkeypatch.setattr(
+            servicio_stock, "_es_momento_valido", lambda: True
+        )
+        servicio_stock._cb_abierto_general = datetime.now(timezone.utc) + timedelta(
+            hours=1
+        )
         r = servicio_stock.obtener_stock(fuente="general", limit=1)
         assert r.metadata.cache_expirado is True
         assert r.metadata.cache_expiro_en > 0

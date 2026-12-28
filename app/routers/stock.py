@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -45,7 +45,7 @@ async def listar_stock(
     tipo: Optional[str] = Query(
         None, description="Filtrar por tipo de almacen: venta, mktd"
     ),
-    fuente: str = Query(
+    fuente: Literal["general", "sucursales", "todas"] = Query(
         "general", description="Fuente de datos: general, sucursales, todas"
     ),
     limit: Optional[int] = Query(
@@ -77,7 +77,7 @@ async def listar_stock(
     "descargar el reporte completo. Debe declararse ANTES de /api/v1/stock/{sku}.",
 )
 async def listar_skus_compactos(
-    fuente: str = Query(
+    fuente: Literal["general", "sucursales", "todas"] = Query(
         "general", description="Fuente de datos: general, sucursales, todas"
     ),
     solo_con_movimiento: bool = Query(
@@ -100,7 +100,7 @@ async def listar_skus_compactos(
 )
 async def obtener_sku(
     sku: str,
-    fuente: str = Query(
+    fuente: Literal["general", "sucursales", "todas"] = Query(
         "general",
         description="Fuente de datos: general, sucursales, todas",
     ),

@@ -91,3 +91,15 @@ y que evitan romper el comportamiento de cache.
   `limit` devuelve ~2 MB: son las dos vias de agotar el quota. Detalle en el
   README.
 
+- **Contrato de resiliencia (NH-1 / NH-5)**:
+  - Los endpoints de lectura son `async def`; el camino sin cache usa
+    `asyncio.to_thread` para descarga/parseo y polling acotado por deadline para
+    perdedores (no `threading.Event.wait`).
+  - `DatosNoDisponiblesError` (`app/core/excepciones.py`) se traduce en un único
+    handler en `app/main.py` → 503 con cuerpo `{codigo, detail, razon, fuente}`.
+  - `turno_no_adquirido`/`espera_agotada` no cuentan como fallo del circuit
+    breaker; `descarga_fallida` y `parseo_fallido` sí.
+  - No se publica snapshot vacío (XLS sin filas): `parseo_fallido`, se conserva
+    la cache previa.
+  - `S1_REQUEST_TIMEOUT >= 5 s` (ValueError al arrancar si no).
+

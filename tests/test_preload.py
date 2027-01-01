@@ -21,6 +21,23 @@ from app.services.s1_service import servicio_stock
 
 RAIZ = Path(__file__).parent.parent
 
+# NH-1: parsear_stock_desde_xls nunca debe devolver datos vacios en los tests
+# de precarga; un parseo vacio ahora se rechaza (no se publica snapshot vacio).
+DATOS_MIN = {
+    "VES": {
+        "T100": {
+            "descripcion": "PRODUCTO T100",
+            "um": "UND",
+            "linea": "01 - X",
+            "grupo": "G",
+            "tipo": "T",
+            "familia": "F",
+            "stock": 1,
+            "predespacho": 0,
+        }
+    }
+}
+
 
 @pytest.fixture
 def _sin_cache():
@@ -67,7 +84,7 @@ class TestPrecargarFuentes:
 
         monkeypatch.setattr(servicio_stock, "_descargar_xls", descarga)
         monkeypatch.setattr(
-            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: {}
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
         )
 
         servicio_stock.precargar_fuentes()
@@ -86,7 +103,7 @@ class TestPrecargarFuentes:
 
         monkeypatch.setattr(servicio_stock, "_descargar_xls", descarga)
         monkeypatch.setattr(
-            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: {}
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
         )
 
         servicio_stock.precargar_fuentes()
@@ -110,7 +127,7 @@ class TestPrecargarFuentes:
 
         monkeypatch.setattr(servicio_stock, "_descargar_xls", descarga)
         monkeypatch.setattr(
-            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: {}
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
         )
 
         servicio_stock.precargar_fuentes()  # no debe levantar
@@ -146,7 +163,6 @@ class TestPrecargaNoBloqueaElArranque:
             "la precarga debe pasar por _refrescar_si_es_necesario: es la via "
             "que respeta el horario laboral y el circuit breaker"
         )
-        assert "_refrescar_en_background" in cuerpo or True
 
 
 class TestRefreshEnBackground:
@@ -155,15 +171,20 @@ class TestRefreshEnBackground:
             servicio_stock, "_descargar_xls", lambda url: "/tmp/no-existe.xls"
         )
         monkeypatch.setattr(
-            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: {}
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
         )
         servicio_stock.precargar_fuentes()
         for _ in range(60):
-            if not any(servicio_stock._refresco_en_curso.values()):
+            if not any(
+                servicio_stock._tokens.tiene_token(f)
+                for f in ("general", "sucursales")
+            ):
                 break
             time.sleep(0.1)
-        assert not any(servicio_stock._refresco_en_curso.values()), (
-            "los flags quedaron prendidos: los refreshes siguientes no se "
+        assert not any(
+            servicio_stock._tokens.tiene_token(f) for f in ("general", "sucursales")
+        ), (
+            "los tokens quedaron prendidos: los refreshes siguientes no se "
             "dispararian"
         )
 
@@ -178,6 +199,9 @@ class TestRefreshEnBackground:
             return "/tmp/no-existe.xls"
 
         monkeypatch.setattr(servicio_stock, "_descargar_xls", descarga)
+        monkeypatch.setattr(
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
+        )
 
         servicio_stock.precargar_fuentes()
         servicio_stock.precargar_fuentes()

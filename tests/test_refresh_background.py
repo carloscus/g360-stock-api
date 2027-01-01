@@ -18,6 +18,23 @@ import pytest
 
 from app.services.s1_service import servicio_stock
 
+# NH-1: parsear_stock_desde_xls nunca debe devolver datos vacios en los tests
+# de refresh; un parseo vacio ahora se rechaza (no se publica snapshot vacio).
+DATOS_MIN = {
+    "VES": {
+        "T100": {
+            "descripcion": "PRODUCTO T100",
+            "um": "UND",
+            "linea": "01 - X",
+            "grupo": "G",
+            "tipo": "T",
+            "familia": "F",
+            "stock": 1,
+            "predespacho": 0,
+        }
+    }
+}
+
 
 @pytest.fixture
 def _cache_vencido():
@@ -31,8 +48,7 @@ def _cache_vencido():
     )
     servicio_stock._fecha_general = datetime.now(timezone.utc) - timedelta(seconds=99999)
     yield
-    servicio_stock._refresco_en_curso["general"] = False
-    servicio_stock._refresco_en_curso["sucursales"] = False
+    servicio_stock._tokens._tokens.clear()
 
 
 class TestRefreshEnBackground:
@@ -47,6 +63,9 @@ class TestRefreshEnBackground:
             return "/tmp/no-existe.xls"
 
         monkeypatch.setattr(servicio_stock, "_descargar_xls", descarga_lenta)
+        monkeypatch.setattr(
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
+        )
 
         t0 = time.perf_counter()
         servicio_stock._refrescar_si_es_necesario("general")
@@ -67,6 +86,9 @@ class TestRefreshEnBackground:
             return "/tmp/no-existe.xls"
 
         monkeypatch.setattr(servicio_stock, "_descargar_xls", descarga)
+        monkeypatch.setattr(
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
+        )
 
         servicio_stock._refrescar_si_es_necesario("general")
         servicio_stock._refrescar_si_es_necesario("general")
@@ -95,45 +117,56 @@ class TestRefreshEnBackground:
             return "/tmp/no-existe.xls"
 
         monkeypatch.setattr(servicio_stock, "_descargar_xls", descarga)
+        monkeypatch.setattr(
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
+        )
 
         # _actualizar_desde_origen toma el lock: se ejecuta en este hilo
         # porque no hay cache y el camino es sincrono.
-        t0 = time.perf_counter()
         hilo = threading.Thread(
             target=lambda: servicio_stock._refrescar_si_es_necesario("general")
         )
         hilo.start()
-        hilo.join(timeout=3)
         bloqueo.set()
+        hilo.join(timeout=10)
 
         assert called, "sin cache debe intentar descargar"
-        assert not hilo.is_alive() or True  # no debe colgarse
+        assert not hilo.is_alive(), "el hilo de descarga no debe colgarse"
 
     def test_el_flag_se_limpia_tras_el_refresh(self, _cache_vencido, monkeypatch):
-        """El flag de 'en curso' debe liberarse al terminar el refresh."""
+        """El token de refresh se libera al terminar el refresh (no queda prendido)."""
         monkeypatch.setattr(
             servicio_stock,
             "_descargar_xls",
             lambda url: "/tmp/no-existe.xls",
         )
         monkeypatch.setattr(
-            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: {}
+            "app.services.s1_service.parsear_stock_desde_xls", lambda ruta: DATOS_MIN
         )
 
         servicio_stock._refrescar_si_es_necesario("general")
         for _ in range(40):
-            if not servicio_stock._refresco_en_curso["general"]:
+            if not servicio_stock._tokens.tiene_token("general"):
                 break
             time.sleep(0.1)
 
-        assert not servicio_stock._refresco_en_curso["general"], (
-            "el flag quedo prendido: los refreshes siguientes no se dispararian"
+        assert not servicio_stock._tokens.tiene_token("general"), (
+            "el token quedo prendido: los refreshes siguientes no se dispararian"
         )
 
 
 class TestMetadataDelCacheVencido:
-    def test_cache_expirado_se_informa(self, _cache_vencido):
+    def test_cache_expirado_se_informa(self, _cache_vencido, monkeypatch):
         """El consumidor debe poder saber que el dato no es fresco."""
+        # CB abierto para que _refrescar_si_es_necesario no descargue en
+        # background y publique fecha nueva (el stub del conftest es rapido y
+        # reemplazaria la fecha vieja antes de construir la respuesta).
+        monkeypatch.setattr(
+            servicio_stock, "_es_momento_valido", lambda: True
+        )
+        servicio_stock._cb_abierto_general = datetime.now(timezone.utc) + timedelta(
+            hours=1
+        )
         r = servicio_stock.obtener_stock(fuente="general", limit=1)
         assert r.metadata.cache_expirado is True
         assert r.metadata.cache_expiro_en > 0

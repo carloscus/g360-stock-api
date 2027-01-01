@@ -3,6 +3,16 @@ from __future__ import annotations
 from pydantic_settings import BaseSettings
 
 
+# Margen de seguridad entre el presupuesto absoluto del camino sincronico
+# (descarga al ERP + parseo + respuesta) y el timeout del request (middleware).
+# El presupuesto debe ser estrictamente menor que request_timeout para que
+# nunca lleguemos a 504 por este camino.
+#
+# NH-5: deadline de pared = request_timeout * 5/6, redondeado hacia abajo.
+# Cotas garantizadas: 5 -> 4.0; 10 -> 8.0; 30 -> 25.0.
+PRESUPUESTO_MARGEN_FRACCION = 5 / 6  # deadline = request_timeout * 5/6
+
+
 class Settings(BaseSettings):
     source1_url: str = (
         "http://appweb.cipsa.com.pe:8054/AlmacenStock/DownLoadFiles"
@@ -58,10 +68,34 @@ class Settings(BaseSettings):
     log_nivel: str = 'INFO'
     # Circuit breaker: maximos fallos consecutivos antes de abrir circuito
     circuit_breaker_max_fallos: int = 3
-    # Circuit breaker: segundos para intentar de nuevo despues de abrir
+    # Circuit breaker: segundos para resetear despues de abrir
     circuit_breaker_reset_seg: int = 300
 
     model_config = {"env_file": ".env", "env_prefix": "S1_"}
 
+    def validar_request_timeout(self) -> None:
+        """Valida que el request_timeout permita un presupuesto de pared.
+
+        NH-5: request_timeout < 5 s es invalido porque no deja margen para
+        el camino sincronico (descarga + parseo + respuesta) antes del 504.
+        """
+        if self.request_timeout < 5:
+            raise ValueError(
+                f"S1_REQUEST_TIMEOUT debe ser >= 5 s (valor actual: {self.request_timeout}s). "
+                "Por debajo de 5 s no cabe el presupuesto absoluto del camino "
+                "sincronico (descarga al ERP + parseo + construccion de respuesta) "
+                "antes de que el middleware corte con 504."
+            )
+
+    def presupuesto_segundos(self) -> float:
+        """Presupuesto absoluto del camino sincronico, en segundos.
+
+        NH-5: deadline de pared = request_timeout * 5/6, redondeado hacia
+        abajo para garantizar deadline < request_timeout en todo valor valido.
+        Cotas garantizadas: 5 -> 4.0; 10 -> 8.0; 30 -> 25.0.
+        """
+        return int(self.request_timeout * PRESUPUESTO_MARGEN_FRACCION)
+
 
 settings = Settings()
+settings.validar_request_timeout()

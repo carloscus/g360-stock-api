@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -23,7 +23,7 @@ router = APIRouter(tags=["stock"])
     "Los campos enriquecidos (precio, ean, keywords, etc.) se completan cuando "
     "el catalogo maestro esta cargado; de lo contrario se retornan con valores por defecto.",
 )
-def listar_stock(
+async def listar_stock(
     almacen: Optional[str] = Query(
         None, description="Filtrar por codigo de almacen (ej: VES, 40, 118)"
     ),
@@ -45,7 +45,7 @@ def listar_stock(
     tipo: Optional[str] = Query(
         None, description="Filtrar por tipo de almacen: venta, mktd"
     ),
-    fuente: str = Query(
+    fuente: Literal["general", "sucursales", "todas"] = Query(
         "general", description="Fuente de datos: general, sucursales, todas"
     ),
     limit: Optional[int] = Query(
@@ -53,7 +53,7 @@ def listar_stock(
     ),
     offset: int = Query(0, description="Items a saltar (paginacion). Ej: 100", ge=0),
 ):
-    return servicio_stock.obtener_stock(
+    return await servicio_stock.obtener_stock_async(
         almacen=almacen,
         busqueda=search,
         linea=linea,
@@ -76,8 +76,8 @@ def listar_stock(
     "familia, UM y categoría. Pensado para que g360-master-data arme el catálogo sin "
     "descargar el reporte completo. Debe declararse ANTES de /api/v1/stock/{sku}.",
 )
-def listar_skus_compactos(
-    fuente: str = Query(
+async def listar_skus_compactos(
+    fuente: Literal["general", "sucursales", "todas"] = Query(
         "general", description="Fuente de datos: general, sucursales, todas"
     ),
     solo_con_movimiento: bool = Query(
@@ -85,7 +85,7 @@ def listar_skus_compactos(
         description="Si es true, omite los SKUs sin stock y sin compromiso",
     ),
 ):
-    return servicio_stock.obtener_skus_compactos(
+    return await servicio_stock.obtener_skus_compactos_async(
         fuente=fuente, solo_con_movimiento=solo_con_movimiento
     )
 
@@ -98,20 +98,14 @@ def listar_skus_compactos(
     "con desglose por almacen. Los campos enriquecidos se completan cuando "
     "el catalogo maestro esta cargado.",
 )
-def obtener_sku(
+async def obtener_sku(
     sku: str,
-    fuente: str = Query(
+    fuente: Literal["general", "sucursales", "todas"] = Query(
         "general",
         description="Fuente de datos: general, sucursales, todas",
     ),
-) -> ItemStockEnriched:
-    item = servicio_stock.obtener_sku_enriched(sku.strip().upper(), fuente=fuente)
-    if not item:
-        raise HTTPException(
-            status_code=404,
-            detail=f"SKU '{sku}' no encontrado en el reporte de stock.",
-        )
-    return item
+):
+    return await servicio_stock.obtener_sku_enriched_async(sku.strip().upper(), fuente=fuente)
 
 
 @router.get(
@@ -120,12 +114,12 @@ def obtener_sku(
     description="Devuelve la lista de codigos de almacen con la cantidad "
     "de SKU que tienen stock registrado en cada uno. Opcionalmente filtra por tipo: venta, mktd o todas.",
 )
-def listar_almacenes(
+async def listar_almacenes(
     tipo: Optional[str] = Query(
         None, description="Filtrar por tipo: venta, mktd, todas"
     ),
 ):
-    return servicio_stock.listar_almacenes(tipo=tipo)
+    return await servicio_stock.listar_almacenes_async(tipo=tipo)
 
 
 @router.get(
@@ -134,8 +128,8 @@ def listar_almacenes(
     description="Devuelve la lista de lineas de producto con la cantidad "
     "de SKU registrados en cada una (solamente disponible en formato completo).",
 )
-def listar_lineas():
-    return servicio_stock.listar_lineas()
+async def listar_lineas():
+    return await servicio_stock.listar_lineas_async()
 
 
 @router.get(
@@ -144,5 +138,5 @@ def listar_lineas():
     description="Devuelve la lista de categorias de negocio con las lineas "
     "que las componen y la cantidad de SKU en cada una.",
 )
-def listar_categorias():
-    return servicio_stock.listar_categorias()
+async def listar_categorias():
+    return await servicio_stock.listar_categorias_async()

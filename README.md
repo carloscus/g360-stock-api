@@ -93,17 +93,15 @@ sequenceDiagram
 
     FE->>API: GET /stock?almacen=S5
     API->>API: _refrescar_si_es_necesario()
-    alt Cache vigente (<10 min)
+    alt Cache vigente (< TTL: 4h general / 24h sucursales)
         API-->>FE: Datos enriquecidos (cache)
-    else Cache vencido + horario válido
-        API->>SOURCE: Descargar XLS (1x)
-        SOURCE-->>API: XLS response
-        API->>API: Parsear + transformar
-        API->>API: Enriquecer con catálogo
-        API->>API: Guardar cache + .bak
-        API-->>FE: Datos frescos
-    else Cache vencido + fuera de horario
-        API-->>FE: Cache viejo (cache_expirado=true)
+    else Cache vencido + horario valido (L-S 7:00-22:59 Lima)
+        API-->>FE: Cache vencido (cache_expirado=true), ~2 ms
+        API->>API: Descarga XLS en background (1x, turnstile + token)
+    else Cache vencido + fuera de horario / domingo
+        API-->>FE: Cache viejo (cache_expirado=true), sin red
+    else Sin datos (maquina P1-P5)
+        API-->>FE: 503 estructurado (codigo, detail, razon, fuente)
     end
 
     Note over API,GH: Catálogo auto-refresh cada 6h (3 intentos + cooldown anti-storm)
@@ -137,7 +135,7 @@ sequenceDiagram
 
 | Parámetro | Tipo | Default | Descripción |
 |-----------|------|---------|-------------|
-| `fuente` | string | `general` | `general`, `sucursales`, `todas` |
+| `fuente` | `general`\|`sucursales`\|`todas` | `general` | `general`, `sucursales`, `todas` (validado; cualquier otro valor devuelve 422) |
 | `solo_con_movimiento` | bool | `true` | Omite SKUs sin stock y sin compromiso |
 
 Devuelve, por SKU: `descripcion`, `um`, `um_nombre`, `linea`, `linea_id`, `grupo`,
@@ -178,7 +176,7 @@ almacén).
 | `categoria` | string | `VINIBALL` | Filtrar por categoría de negocio |
 | `tipo` | string | `venta`, `mktd` | Filtrar por tipo de almacén |
 | `um` | string | `UND`, `KGR` | Filtrar por unidad de medida |
-| `fuente` | string | `general`, `sucursales`, `todas` | Fuente de datos (default: general) |
+| `fuente` | `general`\|`sucursales`\|`todas` | `general`, `sucursales`, `todas` | Fuente de datos (default: general; validado, 422 si otro valor) |
 | `limit` | int | `100` | Máximo de items (max 5000) |
 | `offset` | int | `100` | Paginación |
 
@@ -335,6 +333,8 @@ Campos usados: `sku`, `linea`, `linea_nombre`, `linea_codigo` (origen preferido 
 | SKU con stock pero fuera de catálogo | `/stock`, `/stock/{sku}` | `200`, `sin_catalogo=true` | Existe en reporte, pero no está en allowlist del catálogo maestro; no se asume precio/peso/caja |
 | SKU inexistente en reporte y catálogo | `/api/v1/stock/{sku}` | `404` | No existe para el API |
 | Cache vencido servido | `/stock*` | `200`, `metadata.cache_expirado=true` | Se sirvió último cache válido por TTL/falla/circuito/fuera de horario |
+| Sin datos (sin cache y sin descarga disponible) | `/stock*`, `/resumen`, `/almacenes`, `/lineas`, `/categorias`, `/stock/{sku}` | `503`, `codigo` (`sin_datos` / `datos_no_disponible` / `espera_agotada` / `parseo_fallido` / `turno_no_adquirido` / `descarga_fallida`) | No hay datos que servir: nunca 200 vacío |
+| Health siempre rápido | `/api/v1/health` | `200` | Nunca responde 503; no usa la máquina de estados ni toca el ERP |
 
 ### Trazabilidad
 
@@ -367,13 +367,18 @@ Backup rotativo (`.bak`) si el principal se corrompe. Los items se enriquecen **
 
 ### Reglas de refresco
 
-1. **Sin cache** → descarga forzada (sin importar día/hora)
+1. **Sin cache** → se intenta la descarga (ganador por token con `owner`+`generation`, deadline/presupuesto absoluto). Si hay otro refresh en curso, el request espera acotado por el deadline y responde **503** (`espera_agotada`) si no hay datos al agotarse. Nunca se responde 200 vacío.
 2. **Cache vigente** (< TTL) → sirve directo
 3. **Cache vencido + horario válido** (L-S 7:00–22:59 Lima) → **se sirve el
    cache vencido** (`cache_expirado=true`) y la descarga corre **en background**
 4. **Cache vencido + fuera de horario** → sirve cache vencido (`cache_expirado=true`)
 5. **Descarga falla + hay cache** → sirve cache vencido, reintenta en ~10 min
 6. **Descarga con errores transitorios** → red/timeout/5xx se reintentan con backoff (2–8s) antes de dar el fallo por definitivo
+
+La descarga al ERP está serializada por un **turnstile global** con desfase
+0,2 s entre fuentes (el ERP no tolera dos descargas simultáneas). Cada token
+de fuente lleva `owner`+`generation` con umbral de huérfano de 600 s: un hilo
+que muere con el token no bloquea para siempre.
 
 El TTL es **por fuente**: `S1_CACHE_TTL_SEGUNDOS` (4 h) para la general, que
 consume `/stock`, y `S1_CACHE_TTL_SUCURSALES_SEGUNDOS` (24 h) para la de
@@ -382,9 +387,11 @@ sucursales, que solo alimenta `/almacenes` y `/resumen`.
 El refresh en background existe porque la descarga del ERP tarda ~8,3 s desde
 Render: medido en producción, el request que la disparaba pagaba esa espera
 entera (10,2 s y 11,7 s observados). Con el refresh en background el request
-responde en ~2 ms con el cache vencido y el ERP se actualiza igual. Si **no**
-hay cache, la descarga sigue siendo síncrona: no hay nada que servir y
-responder vacío sería peor que esperar.
+responde en ~2 ms con el cache vencido y el ERP se actualiza igual. **Sin
+cache nunca se sirve 200 vacío**: se usa la máquina de estados con presupuesto
+absoluto (`S1_REQUEST_TIMEOUT * 5/6`, p.ej. 25 s con timeout 30 s) y se devuelve
+**503** antes del middleware, nunca **504** por este camino. `S1_REQUEST_TIMEOUT`
+debe ser >= 5 s (se valida al arrancar, `ValueError` si no).
 
 Con un TTL de 4 h/24 h, las descargas al ERP bajan de **192 a 4 por día**
 (contando 16 h de horario laboral).
@@ -424,11 +431,7 @@ El **84% del refresh es la descarga**, no el CPU. Por eso el arreglo de raiz,
 si toca al refresh, apunta a reducir la dependencia del ERP y no a hacer el
 proceso asincrono.
 
-Se evaluo y **se descarto** precargar el stock en background al arrancar: con
-el disco efimero de Render el primer request pagaba 7,79 s, y la precarga
-lo dejo en 6,84 s (2,7%, dentro del ruido). La razon es que el lock con doble
-verificacion ya serializaba las descargas y evitaba duplicados: la precarga
-solo cambia *quien* inicia la descarga, no cuanto espera el usuario.
+Se evaluo y **se descarto** (variante experimental de medicion antigua) precargar el stock en background al arrancar con un `await` que bloqueara el lifespan: eso habria bloqueado el healthcheck de Render. La precarga actual usa `asyncio.create_task` (ver "Arranque en frio"), con lo que no bloquea el arranque ni el healthcheck.
 ---
 
 ## Configuración
@@ -462,7 +465,9 @@ Variables de entorno (prefix `S1_`):
 | `S1_GLOBAL_RATE_LIMIT` | `150/minute` | Tope global de requests (todas las IPs sumadas). Determinista incluso si el proxy rota la IP percibida |
 | `S1_CATALOGO_REFRESH_MAX_FALLOS` | `2` | Fallos consecutivos de auto-refresh del catálogo antes de abrir cooldown |
 | `S1_CATALOGO_REFRESH_COOLDOWN_SEG` | `300` | Segundos sin reintentar refresh del catálogo tras fallos (anti-storm) |
-| `S1_REQUEST_TIMEOUT` | `30` | Timeout en segundos |
+| `S1_REQUEST_TIMEOUT` | `30` | Timeout en segundos. Debe ser >= 5 s (se valida al arrancar); deriva el
+   presupuesto absoluto de descarga (`request_timeout * 5/6`, p.ej. 25 s con
+   30 s) para que nunca haya 504 por este camino |
 | `S1_CORS_ORIGINS` | `https://carloscus.github.io,http://localhost:3000,http://localhost:5173` | Orígenes CORS permitidos |
 
 ### Límites y rendimiento
@@ -483,8 +488,9 @@ descarga tardaba 38s (el timeout del middleware es 60s).
 Por eso el servicio **precarga el stock en background al arrancar**: la
 descarga se adelanta al arranque y ningun request la espera. El arranque no
 se bloquea (el healthcheck de Render tiene que responder rapido) y el request
-que llegue durante la precarga espera el lock, no dispara una descarga
-duplicada.
+que llegue durante la precarga ve el token tomado, espera acotado por el
+deadline y, si al agotarse no hay datos, responde **503** (`espera_agotada`)
+sin disparar una descarga duplicada.
 
 Medido: con la precarga lista, el primer request responde en **0,010 s**;
 sin ella, en **8,94 s**.
@@ -538,13 +544,11 @@ para que ambas vias instalen lo mismo.
 | Camino | Latencia |
 |---|---|
 | Cache vigente | 16-42 ms |
-| Cache vencido, dentro de horario laboral (L-S 7:00-22:59 Lima) | el request que dispara el refresh **espera** la descarga al ERP: ~7,5 s |
+| Cache vencido, dentro de horario laboral (L-S 7:00-22:59 Lima) | ~2 ms (se sirve cache vencido con cache_expirado=true; el refresh corre en background, no lo espera el request) |
 | Cache vencido, fuera de horario | ~20 ms (se sirve el cache vencido) |
 | Cold start (el dyno dormio) | ~10-15 s (lifespan + catalogo) |
 
-El refresh es bloqueante y sincronico, pero el lock con doble verificacion
-garantiza que **solo un request** dispare la descarga: el resto espera el lock
-y sale rapido con el cache ya fresco.
+El refresh se dispara en background (create_task) y no bloquea el request: el request responde ~2 ms con el cache vencido. El turnstile global con token+generation garantiza que **solo un request/hilo** dispare la descarga al ERP; el resto espera acotado por el deadline y, si se agota, responde 503 (nunca 504).
 
 ---
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -78,7 +79,13 @@ async def subir_catalogo(
     summary="Lista del catalogo maestro",
     description="Devuelve el catalogo de productos completo (solo campos de catalogo, sin stock ni almacenes).",
 )
-def listar_catalogo() -> CatalogoResponse:
+async def listar_catalogo() -> CatalogoResponse:
+    # N-B: la construccion y serializacion del catalogo (~2.5 MB) ocurre
+    # fuera del event loop para no saturarlo con requests concurrentes.
+    return await asyncio.to_thread(_construir_catalogo_respuesta)
+
+
+def _construir_catalogo_respuesta() -> CatalogoResponse:
     catalog = catalog_service._catalog
     items = sorted(
         catalog.values(),
@@ -116,12 +123,5 @@ def listar_catalogo() -> CatalogoResponse:
     summary="Estado del catalogo",
     description="Devuelve el estado del catalogo cargado en memoria.",
 )
-def estado_catalogo() -> CatalogHealthResponse:
-    h = catalog_service.health()
-    return CatalogHealthResponse(
-        cargado=h["cargado"],
-        total_skus=h["total_skus"],
-        edad_segundos=h["edad_segundos"],
-        stale=h["stale"],
-        ttl_segundos=h["ttl_segundos"],
-    )
+async def estado_catalogo() -> dict:
+    return await asyncio.to_thread(catalog_service.health)

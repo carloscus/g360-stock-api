@@ -14,5 +14,5 @@ router = APIRouter(tags=["health"])
     summary="Verificar estado del servicio",
     description="Devuelve el estado actual del servicio, incluyendo informacion del cache.",
 )
-def health_check() -> HealthResponse:
-    return servicio_stock.obtener_health()
+async def health_check() -> HealthResponse:
+    return await servicio_stock.obtener_health_async()

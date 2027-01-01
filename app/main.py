@@ -17,6 +17,8 @@ from starlette.responses import Response as StarletteResponse
 from starlette.types import ASGIApp
 
 from app.config import settings
+from app.core.estado import cuerpo_error_503
+from app.core.excepciones import DatosNoDisponiblesError
 from app.routers import catalog, health, resumen, stock, upload
 from app.services.catalog_service import catalog_service
 
@@ -56,6 +58,16 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._ventanas: dict[str, tuple[float, int]] = {}
         self._global_ventana_state: tuple[float, int] = (0.0, 0)
         self._lock = threading.Lock()
+
+    def reset(self) -> None:
+        """Reinicia contadores de rate limit (ventana por IP y global).
+
+        Metodo publico para tests: evita tocar atributos privados desde
+        conftest.
+        """
+        with self._lock:
+            self._ventanas.clear()
+            self._global_ventana_state = (0.0, 0)
 
     @staticmethod
     def _parsear_limite(limite: str) -> tuple[int, int]:
@@ -138,12 +150,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
-def verificar_api_key(api_key: str = Depends(api_key_header)) -> None:
+async def verificar_api_key(api_key: str = Depends(api_key_header)) -> None:
     if settings.api_key and api_key != settings.api_key:
         raise HTTPException(status_code=403, detail="API Key invalida")
 
 
-def verificar_read_api_key(api_key: str = Depends(api_key_header)) -> None:
+async def verificar_read_api_key(api_key: str = Depends(api_key_header)) -> None:
     """Allow the scoped read key or the legacy/admin key for compatibility."""
     allowed = {key for key in (settings.read_api_key, settings.api_key) if key}
     if allowed and api_key not in allowed:
@@ -172,6 +184,13 @@ async def lifespan(app: FastAPI):
                 logger.warning("Auto-carga fallo: %s", resultado.get("error"))
         except (OSError, RuntimeError) as e:
             logger.exception("Auto-carga fallo inesperado: %s", e)
+
+    # Bucle periodico de refresco del catalogo (N-A: fuera del request path).
+    # El catalogo se refresca solo al arrancar (lifespan), por lo que en un
+    # dyno de vida larga se congelaria desde el arranque. Este bucle lo
+    # mantiene vivo sin bloquear el request path ni el arranque.
+    tarea_catalogo = asyncio.create_task(_bucle_refresco_catalogo())
+
     # Precarga del stock en background. El disco de Render es efimero: cada
     # reinicio del dyno pierde el cache, y sin esto el primer request
     # descarga del ERP de forma sincrona (se observaron 504 Gateway Timeout
@@ -189,7 +208,32 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         tarea_preload.cancel()
+        tarea_catalogo.cancel()
         logger.info("G360 Stock API detenida.")
+
+
+async def refrescar_catalogo_background() -> None:
+    """Refresca el catalogo si esta stale (N-A: fuera del request path).
+
+    Se ejecuta en un hilo para no bloquear el event loop: _refrescar_si_es_stale
+    hace I/O de red (httpx.get) pero nunca bloquea la lectura del request.
+    """
+    await asyncio.to_thread(catalog_service._refrescar_si_es_stale)
+
+
+async def _bucle_refresco_catalogo() -> None:
+    """Refresca el catalogo periodicamente mientras el dyno este vivo.
+
+    El intervalo es la mitad del TTL (acotado entre 60s y 3600s) para
+    refrescar antes de que expire, sin saturar la fuente remota.
+    """
+    intervalo = max(60, min(3600, settings.catalogo_ttl_segundos // 2))
+    while True:
+        await asyncio.sleep(intervalo)
+        try:
+            await refrescar_catalogo_background()
+        except Exception:
+            logger.exception("Refresh periodico de catalogo fallo")
 
 
 # ── App ─────────────────────────────────────────────────────────────
@@ -206,6 +250,28 @@ app = FastAPI(
     },
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(DatosNoDisponiblesError)
+async def datos_no_disponibles_handler(request, exc: DatosNoDisponiblesError):
+    """Handler unico de DatosNoDisponiblesError -> 503 con cuerpo pineado.
+
+    Nunca deja escapar la excepcion de dominio: se traduce a una respuesta
+    graciosa (503) sin 504 ni RuntimeError. `codigo` es `exc.codigo` y puede
+    ser cualquiera de: `sin_datos`, `datos_no_disponible`, `espera_agotada`,
+    `parseo_fallido`, `turno_no_adquirido`, `descarga_fallida`.
+    """
+    return JSONResponse(
+        status_code=503,
+        content=cuerpo_error_503(
+            codigo=exc.codigo,
+            detalle=f"No hay datos disponibles para la fuente {exc.fuente}",
+            razon=exc.razon,
+            fuente=exc.fuente,
+            cache_expirado=exc.cache_expirado,
+        ),
+    )
+
 
 # ── Rate limiting ───────────────────────────────────────────────────
 # Dos capas: por IP (mejor esfuerzo detras de proxy) + tope global
